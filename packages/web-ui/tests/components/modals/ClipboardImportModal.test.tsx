@@ -1,0 +1,677 @@
+import {fireEvent, render, screen, waitFor} from '@testing-library/react';
+import {open} from '@tauri-apps/plugin-dialog';
+import {readTextFile} from '@tauri-apps/plugin-fs';
+import {readText} from '@tauri-apps/plugin-clipboard-manager';
+import {act} from '@testing-library/react';
+import {DATA_IMPORT_FILE_LIMIT} from '@/utils/dataImportFile';
+import {TABLE_TRANSFER_DEADLINE_MS} from '@/utils/tableTransfer';
+import {invoke} from '@tauri-apps/api/core';
+import {beforeEach, describe, expect, it, vi} from 'vitest';
+
+import {ClipboardImportModal} from '@/components/modals/ClipboardImportModal';
+import {chooseOption} from '../../support/select';
+
+const invokeMock = vi.mocked(invoke);
+const client = {call: invoke};
+vi.mock('@/hooks/useTabularisClient', () => ({
+    useTabularisClient: () => client,
+}));
+const translateMock = vi.hoisted(() => (key: string) => key);
+
+vi.mock('react-i18next', () => ({
+    useTranslation: () => ({t: translateMock}),
+}));
+
+// Use the real icons; the global setup mock only stubs a fixed subset.
+vi.mock('lucide-react', async (importOriginal) => await importOriginal());
+
+const platform = {
+    readClipboard: () => readText(),
+    chooseInputFile: async () => {
+        const path = await open();
+        return typeof path === 'string' ? {name: path.split('/').pop()!, reference: path} : null;
+    },
+    readInputFile: async (path: string) => new TextEncoder().encode(await readTextFile(path)),
+};
+vi.mock('@/hooks/usePlatformCapabilities', () => ({
+    usePlatformCapabilities: () => platform,
+}));
+
+vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({readText: vi.fn()}));
+vi.mock('@tauri-apps/plugin-dialog', () => ({open: vi.fn()}));
+vi.mock('@tauri-apps/plugin-fs', () => ({stat: vi.fn(), readTextFile: vi.fn()}));
+
+vi.mock('@/hooks/useDatabase', () => ({
+    useDatabase: () => ({
+        activeConnectionId: 'c1',
+        activeDriver: 'postgres',
+        activeSchema: 'public',
+    }),
+}));
+
+vi.mock('@/hooks/useSettings', () => ({
+    useSettings: () => ({settings: {}}),
+}));
+
+vi.mock('@/hooks/useDataTypes', () => ({
+    useDataTypes: () => ({dataTypes: []}),
+}));
+
+const renderModal = (schema?: string) =>
+    render(<ClipboardImportModal isOpen schema={schema} onClose={vi.fn()} onSuccess={vi.fn()} />);
+
+describe('ClipboardImportModal target schema', () => {
+    beforeEach(() => {
+        invokeMock.mockReset();
+        vi.mocked(open).mockReset().mockResolvedValue('/tmp/items.csv');
+        vi.mocked(readTextFile).mockReset().mockResolvedValue('sku,name\nKB-202,File Keyboard');
+        vi.mocked(readText).mockReset().mockResolvedValue('sku\tname\nKB-101\tMechanical Keyboard');
+        invokeMock.mockImplementation(async (command) =>
+            command === 'execute_clipboard_import' ? {rows_inserted: 1, table_created: true} : [],
+        );
+    });
+
+    it.each([
+        ['the schema it was opened for', 'sales', 'sales'],
+        ['the active schema by default', undefined, 'public'],
+    ])('checks existing tables in %s', async (_label, schema, expected) => {
+        renderModal(schema);
+
+        await waitFor(() =>
+            expect(invokeMock).toHaveBeenCalledWith('get_tables', {
+                connectionId: 'c1',
+                schema: expected,
+            }),
+        );
+    });
+
+    it('imports into the schema it was opened for', async () => {
+        renderModal('sales');
+
+        fireEvent.change(
+            await screen.findByPlaceholderText('clipboardImport.tableNamePlaceholder'),
+            {
+                target: {value: 'new_arrivals'},
+            },
+        );
+        fireEvent.click(await screen.findByRole('button', {name: 'clipboardImport.import'}));
+
+        await waitFor(() =>
+            expect(invokeMock).toHaveBeenCalledWith('execute_clipboard_import', {
+                req: expect.objectContaining({table_name: 'new_arrivals', schema: 'sales'}),
+            }),
+        );
+    });
+    it.each([
+        ['csv', 'sku,name\nKB-202,File Keyboard'],
+        ['tsv', 'sku\tname\nKB-202\tFile Keyboard'],
+        ['json', '[{"sku":"KB-202","name":"File Keyboard"}]'],
+        ['md', '| sku | name |\n| --- | --- |\n| KB-202 | File Keyboard |'],
+    ])(
+        'imports a %s file through the existing schema and row pipeline',
+        async (extension, text) => {
+            vi.mocked(open).mockResolvedValue(`/tmp/items.${extension}`);
+            vi.mocked(readTextFile).mockResolvedValue(text);
+            renderModal('sales');
+            await screen.findByPlaceholderText('clipboardImport.tableNamePlaceholder');
+            fireEvent.click(screen.getByRole('button', {name: 'clipboardImport.fileSource'}));
+            await screen.findByText(`items.${extension}`);
+            expect(open).toHaveBeenCalled();
+            fireEvent.change(screen.getByPlaceholderText('clipboardImport.tableNamePlaceholder'), {
+                target: {value: 'imported_items'},
+            });
+            fireEvent.click(screen.getByRole('button', {name: 'clipboardImport.import'}));
+            await waitFor(() =>
+                expect(invokeMock).toHaveBeenCalledWith('execute_clipboard_import', {
+                    req: expect.objectContaining({
+                        schema: 'sales',
+                        table_name: 'imported_items',
+                        rows: [['KB-202', 'File Keyboard']],
+                        create_table: true,
+                    }),
+                }),
+            );
+        },
+    );
+
+    it('keeps a quoted multiline CSV cell through import execution', async () => {
+        vi.mocked(readTextFile).mockResolvedValue('id,note\n1,"first\nsecond"');
+        renderModal();
+        await screen.findByPlaceholderText('clipboardImport.tableNamePlaceholder');
+        fireEvent.click(screen.getByRole('button', {name: 'clipboardImport.fileSource'}));
+        await screen.findByText('items.csv');
+        fireEvent.change(screen.getByPlaceholderText('clipboardImport.tableNamePlaceholder'), {
+            target: {value: 'notes'},
+        });
+        fireEvent.click(screen.getByRole('button', {name: 'clipboardImport.import'}));
+        await waitFor(() =>
+            expect(invokeMock).toHaveBeenCalledWith('execute_clipboard_import', {
+                req: expect.objectContaining({rows: [['1', 'first\nsecond']]}),
+            }),
+        );
+    });
+
+    it('preserves the clipboard preview if the file picker is cancelled', async () => {
+        vi.mocked(open).mockResolvedValue(null);
+        renderModal();
+        await screen.findAllByText('Mechanical Keyboard');
+        fireEvent.click(screen.getByRole('button', {name: 'clipboardImport.fileSource'}));
+        await waitFor(() => expect(screen.queryByRole('status')).not.toBeInTheDocument());
+        expect(screen.getAllByText('Mechanical Keyboard').length).toBeGreaterThan(0);
+        expect(readTextFile).not.toHaveBeenCalled();
+    });
+
+    it('rejects large files before parsing and retains the prior preview', async () => {
+        vi.mocked(readTextFile).mockResolvedValue('x'.repeat(DATA_IMPORT_FILE_LIMIT + 1));
+        renderModal();
+        await screen.findAllByText('Mechanical Keyboard');
+        fireEvent.click(screen.getByRole('button', {name: 'clipboardImport.fileSource'}));
+        await screen.findByText('clipboardImport.fileTooLarge');
+        expect(readTextFile).toHaveBeenCalled();
+        expect(screen.getAllByText('Mechanical Keyboard').length).toBeGreaterThan(0);
+        expect(invokeMock).not.toHaveBeenCalledWith('execute_clipboard_import', expect.anything());
+    });
+
+    it('reports file read errors inline', async () => {
+        vi.mocked(readTextFile).mockRejectedValue(new Error('Permission denied'));
+        renderModal();
+        await screen.findAllByText('Mechanical Keyboard');
+        fireEvent.click(screen.getByRole('button', {name: 'clipboardImport.fileSource'}));
+        await screen.findByText('clipboardImport.fileReadError: Permission denied');
+    });
+
+    it('shows the plain noData message for a readable file without rows', async () => {
+        vi.mocked(readTextFile).mockResolvedValue('  \n');
+        renderModal();
+        await screen.findAllByText('Mechanical Keyboard');
+        fireEvent.click(screen.getByRole('button', {name: 'clipboardImport.fileSource'}));
+        await screen.findByText('clipboardImport.noData');
+        expect(screen.queryByText(/clipboardImport\.fileReadError/)).not.toBeInTheDocument();
+    });
+
+    it('retries the file picker after a failed first file pick', async () => {
+        vi.mocked(readText).mockResolvedValue('');
+        vi.mocked(readTextFile).mockResolvedValueOnce('x'.repeat(DATA_IMPORT_FILE_LIMIT + 1));
+        renderModal();
+        await screen.findByText('clipboardImport.noData');
+        fireEvent.click(screen.getByRole('button', {name: 'clipboardImport.fileSource'}));
+        await screen.findByText('clipboardImport.fileTooLarge');
+        fireEvent.click(screen.getByRole('button', {name: 'clipboardImport.retry'}));
+        await screen.findByText('items.csv');
+        expect(open).toHaveBeenCalledTimes(2);
+        expect(readText).toHaveBeenCalledTimes(1);
+    });
+
+    it('retries the clipboard when the file picker was cancelled', async () => {
+        vi.mocked(readText).mockResolvedValue('');
+        vi.mocked(open).mockResolvedValue(null);
+        renderModal();
+        await screen.findByText('clipboardImport.noData');
+        fireEvent.click(screen.getByRole('button', {name: 'clipboardImport.fileSource'}));
+        await waitFor(() => expect(open).toHaveBeenCalledTimes(1));
+        await waitFor(() => expect(screen.queryByRole('status')).not.toBeInTheDocument());
+        fireEvent.click(screen.getByRole('button', {name: 'clipboardImport.retry'}));
+        await waitFor(() => expect(readText).toHaveBeenCalledTimes(2));
+        expect(open).toHaveBeenCalledTimes(1);
+    });
+
+    it('discards an older file read after the clipboard is selected', async () => {
+        let finish!: (text: string) => void;
+        vi.mocked(readTextFile).mockReturnValue(
+            new Promise((resolve) => {
+                finish = resolve;
+            }),
+        );
+        renderModal();
+        await screen.findAllByText('Mechanical Keyboard');
+        fireEvent.click(screen.getByRole('button', {name: 'clipboardImport.fileSource'}));
+        await waitFor(() => expect(readTextFile).toHaveBeenCalled());
+        fireEvent.click(screen.getByRole('button', {name: 'clipboardImport.clipboardSource'}));
+        await screen.findAllByText('Mechanical Keyboard');
+        await act(async () => {
+            finish('sku,name\nKB-202,Stale File');
+        });
+        expect(screen.queryByText('Stale File')).not.toBeInTheDocument();
+        expect(screen.queryByText('items.csv')).not.toBeInTheDocument();
+    });
+
+    it('discards pending file reads across close and reopen', async () => {
+        let finish!: (text: string) => void;
+        vi.mocked(readTextFile).mockReturnValue(
+            new Promise((resolve) => {
+                finish = resolve;
+            }),
+        );
+        const props = {onClose: vi.fn(), onSuccess: vi.fn()};
+        const view = render(<ClipboardImportModal isOpen {...props} />);
+        await screen.findAllByText('Mechanical Keyboard');
+        fireEvent.click(screen.getByRole('button', {name: 'clipboardImport.fileSource'}));
+        await waitFor(() => expect(readTextFile).toHaveBeenCalled());
+        view.rerender(<ClipboardImportModal isOpen={false} {...props} />);
+        view.rerender(<ClipboardImportModal isOpen {...props} />);
+        await screen.findAllByText('Mechanical Keyboard');
+        await act(async () => {
+            finish('sku,name\nKB-202,Stale File');
+        });
+        expect(screen.queryByText('Stale File')).not.toBeInTheDocument();
+    });
+
+    it('loads an xlsx workbook, switches sheets, toggles header row, and imports via execute_xlsx_import', async () => {
+        vi.mocked(open).mockResolvedValue('/tmp/report.xlsx');
+        const salesPreview = {
+            sheets: ['Sales', 'Metrics'],
+            selectedSheet: 'Sales',
+            headers: ['id', 'active', 'order_date'],
+            rows: [['1', 'true', '2026-01-15']],
+            inferredColumns: [
+                {
+                    name: 'id',
+                    sqlType: 'INTEGER',
+                    nullable: false,
+                    sampleValues: ['1'],
+                    confidence: 'high',
+                },
+                {
+                    name: 'active',
+                    sqlType: 'BOOLEAN',
+                    nullable: false,
+                    sampleValues: ['true'],
+                    confidence: 'high',
+                },
+                {
+                    name: 'order_date',
+                    sqlType: 'DATE',
+                    nullable: false,
+                    sampleValues: ['2026-01-15'],
+                    confidence: 'high',
+                },
+            ],
+            rowCount: 1,
+            hasHeaderRow: true,
+            warnings: [],
+        };
+        const metricsPreview = {
+            sheets: ['Sales', 'Metrics'],
+            selectedSheet: 'Metrics',
+            headers: ['col_1', 'col_2'],
+            rows: [
+                ['10', 'alpha'],
+                ['20', 'beta'],
+            ],
+            inferredColumns: [
+                {
+                    name: 'col_1',
+                    sqlType: 'INTEGER',
+                    nullable: false,
+                    sampleValues: ['10', '20'],
+                    confidence: 'high',
+                },
+                {
+                    name: 'col_2',
+                    sqlType: 'TEXT',
+                    nullable: false,
+                    sampleValues: ['alpha', 'beta'],
+                    confidence: 'high',
+                },
+            ],
+            rowCount: 2,
+            hasHeaderRow: false,
+            warnings: [],
+        };
+        const metricsWithHeader = {
+            ...metricsPreview,
+            headers: ['col_10', 'alpha'],
+            rows: [['20', 'beta']],
+            rowCount: 1,
+            hasHeaderRow: true,
+        };
+
+        invokeMock.mockImplementation(async (command, payload) => {
+            if (command === 'preview_xlsx_import') {
+                const args = payload as {sheetName?: string; hasHeaderRow?: boolean};
+                if (args.sheetName === 'Metrics' && args.hasHeaderRow === true) {
+                    return metricsWithHeader;
+                }
+                if (args.sheetName === 'Metrics') return metricsPreview;
+                return salesPreview;
+            }
+            if (command === 'execute_xlsx_import') {
+                return {rows_inserted: 1, table_created: true};
+            }
+            return [];
+        });
+
+        renderModal();
+        await screen.findAllByText('Mechanical Keyboard');
+        fireEvent.click(screen.getByRole('button', {name: 'clipboardImport.fileSource'}));
+        await screen.findByText('report.xlsx');
+        expect(invokeMock).toHaveBeenCalledWith('preview_xlsx_import', {
+            filePath: '/tmp/report.xlsx',
+        });
+
+        // Switch sheet to Metrics
+        chooseOption(screen.getByRole('button', {name: 'clipboardImport.sheetLabel'}), 'Metrics');
+        await screen.findAllByText('alpha');
+        expect(invokeMock).toHaveBeenCalledWith('preview_xlsx_import', {
+            filePath: '/tmp/report.xlsx',
+            sheetName: 'Metrics',
+        });
+
+        // Toggle header row on Metrics
+        const headerCheckbox = screen.getByLabelText('clipboardImport.firstRowHeader');
+        fireEvent.click(headerCheckbox);
+        await waitFor(() =>
+            expect(invokeMock).toHaveBeenCalledWith('preview_xlsx_import', {
+                filePath: '/tmp/report.xlsx',
+                sheetName: 'Metrics',
+                hasHeaderRow: true,
+            }),
+        );
+
+        // Set table name and execute import
+        fireEvent.change(screen.getByPlaceholderText('clipboardImport.tableNamePlaceholder'), {
+            target: {value: 'metrics_imported'},
+        });
+        fireEvent.click(screen.getByRole('button', {name: 'clipboardImport.import'}));
+        await waitFor(() =>
+            expect(invokeMock).toHaveBeenCalledWith(
+                'execute_xlsx_import',
+                {
+                    filePath: '/tmp/report.xlsx',
+                    req: expect.objectContaining({
+                        connection_id: 'c1',
+                        table_name: 'metrics_imported',
+                        sheet_name: 'Metrics',
+                        has_header_row: true,
+                        column_indices: [0, 1],
+                        create_table: true,
+                    }),
+                },
+                {deadlineMs: TABLE_TRANSFER_DEADLINE_MS},
+            ),
+        );
+    });
+
+    it('uploads a browser workbook again when the server dropped it before import', async () => {
+        const blob = new Blob(['xlsx-bytes']);
+        const uploadFile = vi
+            .fn()
+            .mockResolvedValueOnce({token: 'tok-1'})
+            .mockResolvedValueOnce({token: 'tok-2'});
+        Object.assign(client, {uploadFile});
+        Object.assign(platform, {
+            negotiation: {environment: 'browser', capabilities: {}},
+            readInputBlob: vi.fn().mockResolvedValue(blob),
+        });
+        try {
+            vi.mocked(open).mockResolvedValue('/tmp/report.xlsx');
+            let executeCalls = 0;
+            invokeMock.mockImplementation(async (command) => {
+                if (command === 'preview_xlsx_import') {
+                    return {
+                        sheets: ['Sheet1'],
+                        selectedSheet: 'Sheet1',
+                        headers: ['id'],
+                        rows: [['1']],
+                        inferredColumns: [
+                            {
+                                name: 'id',
+                                sqlType: 'INTEGER',
+                                nullable: false,
+                                sampleValues: ['1'],
+                                confidence: 'high',
+                            },
+                        ],
+                        rowCount: 1,
+                        hasHeaderRow: true,
+                        warnings: [],
+                    };
+                }
+                if (command === 'execute_xlsx_import') {
+                    executeCalls += 1;
+                    if (executeCalls === 1) {
+                        throw new Error(
+                            'xlsx_upload_unavailable: File transfer token is missing or expired',
+                        );
+                    }
+                    return {rows_inserted: 1, table_created: true};
+                }
+                return [];
+            });
+
+            renderModal();
+            await screen.findAllByText('Mechanical Keyboard');
+            fireEvent.click(screen.getByRole('button', {name: 'clipboardImport.fileSource'}));
+            await screen.findByText('report.xlsx');
+            expect(invokeMock).toHaveBeenCalledWith('preview_xlsx_import', {uploadToken: 'tok-1'});
+
+            fireEvent.change(screen.getByPlaceholderText('clipboardImport.tableNamePlaceholder'), {
+                target: {value: 'report'},
+            });
+            fireEvent.click(screen.getByRole('button', {name: 'clipboardImport.import'}));
+            await waitFor(() =>
+                expect(invokeMock).toHaveBeenCalledWith(
+                    'execute_xlsx_import',
+                    {
+                        uploadToken: 'tok-2',
+                        req: expect.objectContaining({table_name: 'report', sheet_name: 'Sheet1'}),
+                    },
+                    {deadlineMs: TABLE_TRANSFER_DEADLINE_MS},
+                ),
+            );
+            expect(executeCalls).toBe(2);
+            expect(uploadFile).toHaveBeenLastCalledWith({
+                contents: blob,
+                fileName: 'report.xlsx',
+                purpose: 'data-import',
+            });
+        } finally {
+            Reflect.deleteProperty(client, 'uploadFile');
+            Reflect.deleteProperty(platform, 'negotiation');
+            Reflect.deleteProperty(platform, 'readInputBlob');
+        }
+    });
+
+    it('clears retained xlsx preview when reopened with an empty clipboard', async () => {
+        vi.mocked(open).mockResolvedValue('/tmp/large.xlsx');
+        invokeMock.mockImplementation(async (command) => {
+            if (command === 'preview_xlsx_import') {
+                return {
+                    sheets: ['Data'],
+                    selectedSheet: 'Data',
+                    headers: ['id'],
+                    rows: [['1']],
+                    inferredColumns: [
+                        {
+                            name: 'id',
+                            sqlType: 'INTEGER',
+                            nullable: false,
+                            sampleValues: ['1'],
+                            confidence: 'high',
+                        },
+                    ],
+                    rowCount: 250,
+                    hasHeaderRow: true,
+                    warnings: [],
+                };
+            }
+            return [];
+        });
+
+        const {rerender} = renderModal();
+        await screen.findAllByText('Mechanical Keyboard');
+        fireEvent.click(screen.getByRole('button', {name: 'clipboardImport.fileSource'}));
+        await screen.findByText('large.xlsx');
+
+        // Close modal and clear clipboard before reopening
+        vi.mocked(readText).mockResolvedValue('');
+        rerender(
+            <ClipboardImportModal
+                isOpen={false}
+                onClose={vi.fn()}
+                onSuccess={vi.fn()}
+                schema="analytics"
+            />,
+        );
+        rerender(
+            <ClipboardImportModal
+                isOpen
+                onClose={vi.fn()}
+                onSuccess={vi.fn()}
+                schema="analytics"
+            />,
+        );
+
+        await screen.findByText('clipboardImport.noData');
+        expect(screen.queryByText('large.xlsx')).not.toBeInTheDocument();
+        expect(
+            screen.queryByRole('button', {name: 'clipboardImport.import'}),
+        ).not.toBeInTheDocument();
+    });
+
+    it('rebuilds append-mode column mapping after switching sheet or toggling header row', async () => {
+        vi.mocked(open).mockResolvedValue('/tmp/report.xlsx');
+        const salesPreview = {
+            sheets: ['Sales', 'Metrics'],
+            selectedSheet: 'Sales',
+            headers: ['id', 'amount'],
+            rows: [['1', '42']],
+            inferredColumns: [
+                {
+                    name: 'id',
+                    sqlType: 'INTEGER',
+                    nullable: false,
+                    sampleValues: ['1'],
+                    confidence: 'high',
+                },
+                {
+                    name: 'amount',
+                    sqlType: 'INTEGER',
+                    nullable: false,
+                    sampleValues: ['42'],
+                    confidence: 'high',
+                },
+            ],
+            rowCount: 1,
+            hasHeaderRow: true,
+            warnings: [],
+        };
+        const metricsNoHeader = {
+            sheets: ['Sales', 'Metrics'],
+            selectedSheet: 'Metrics',
+            headers: ['col_1', 'col_2'],
+            rows: [
+                ['id', 'label'],
+                ['10', 'alpha'],
+            ],
+            inferredColumns: [
+                {
+                    name: 'col_1',
+                    sqlType: 'TEXT',
+                    nullable: false,
+                    sampleValues: ['id', '10'],
+                    confidence: 'high',
+                },
+                {
+                    name: 'col_2',
+                    sqlType: 'TEXT',
+                    nullable: false,
+                    sampleValues: ['label', 'alpha'],
+                    confidence: 'high',
+                },
+            ],
+            rowCount: 2,
+            hasHeaderRow: false,
+            warnings: [],
+        };
+        const metricsWithHeader = {
+            sheets: ['Sales', 'Metrics'],
+            selectedSheet: 'Metrics',
+            headers: ['id', 'label'],
+            rows: [['10', 'alpha']],
+            inferredColumns: [
+                {
+                    name: 'id',
+                    sqlType: 'INTEGER',
+                    nullable: false,
+                    sampleValues: ['10'],
+                    confidence: 'high',
+                },
+                {
+                    name: 'label',
+                    sqlType: 'TEXT',
+                    nullable: false,
+                    sampleValues: ['alpha'],
+                    confidence: 'high',
+                },
+            ],
+            rowCount: 1,
+            hasHeaderRow: true,
+            warnings: [],
+        };
+
+        invokeMock.mockImplementation(async (command, payload) => {
+            if (command === 'get_tables') return [{name: 'metrics_existing'}];
+            if (command === 'get_columns') return [{name: 'id'}, {name: 'label'}];
+            if (command === 'preview_xlsx_import') {
+                const args = payload as {sheetName?: string; hasHeaderRow?: boolean};
+                if (args.sheetName === 'Metrics' && args.hasHeaderRow === true) {
+                    return metricsWithHeader;
+                }
+                if (args.sheetName === 'Metrics') return metricsNoHeader;
+                return salesPreview;
+            }
+            if (command === 'execute_xlsx_import') {
+                return {rows_inserted: 1, table_created: false};
+            }
+            return [];
+        });
+
+        renderModal();
+        await screen.findAllByText('Mechanical Keyboard');
+        fireEvent.click(screen.getByRole('button', {name: 'clipboardImport.fileSource'}));
+        await screen.findByText('report.xlsx');
+
+        const importButton = screen.getByRole('button', {name: 'clipboardImport.import'});
+
+        // Enter append mode and select existing table metrics_existing
+        fireEvent.click(screen.getByRole('button', {name: /clipboardImport\.appendTo/}));
+        chooseOption(
+            screen.getByRole('button', {name: 'clipboardImport.selectTablePlaceholder'}),
+            'metrics_existing',
+        );
+        await waitFor(() => expect(importButton).not.toBeDisabled());
+
+        // Switch to Metrics (no header -> col_1/col_2 do not match)
+        chooseOption(screen.getByRole('button', {name: 'clipboardImport.sheetLabel'}), 'Metrics');
+        await screen.findAllByText('alpha');
+        await waitFor(() => expect(importButton).toBeDisabled());
+
+        // Toggle header row on -> id and label auto-map and Import re-enables
+        fireEvent.click(screen.getByLabelText('clipboardImport.firstRowHeader'));
+        await waitFor(() => expect(importButton).not.toBeDisabled());
+
+        // Switch back to Sales -> id auto-maps and Import stays enabled
+        chooseOption(screen.getByRole('button', {name: 'clipboardImport.sheetLabel'}), 'Sales');
+        await screen.findAllByText('42');
+        await waitFor(() => expect(importButton).not.toBeDisabled());
+
+        fireEvent.click(importButton);
+        await waitFor(() =>
+            expect(invokeMock).toHaveBeenCalledWith(
+                'execute_xlsx_import',
+                {
+                    filePath: '/tmp/report.xlsx',
+                    req: expect.objectContaining({
+                        table_name: 'metrics_existing',
+                        sheet_name: 'Sales',
+                        create_table: false,
+                        column_indices: [0],
+                        columns: [expect.objectContaining({name: 'id'})],
+                    }),
+                },
+                {deadlineMs: TABLE_TRANSFER_DEADLINE_MS},
+            ),
+        );
+    });
+});

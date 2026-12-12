@@ -1,0 +1,102 @@
+{
+  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "productName": "tabularis",
+  "version": "0.36.0",
+  "identifier": "tabularis",
+  "build": {
+    "frontendDist": "../packages/web-ui/dist",
+    "devUrl": "http://localhost:5173",
+    "beforeDevCommand": "pnpm build:plugin-guest && pnpm dev",
+    "beforeBuildCommand": "pnpm build:plugin-guest && pnpm build"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "tabularis",
+        "dragDropEnabled": false,
+        "width": 1280,
+        "height": 800,
+        "resizable": true,
+        "fullscreen": false,
+        "backgroundColor": "#020617"
+      }
+    ],
+    "security": {
+      "csp": {
+        "default-src": "'self'",
+        "script-src": "'self'",
+        "worker-src": "'self' blob:",
+        "style-src": "'self' 'unsafe-inline'",
+        "img-src": "'self' data: blob: asset: http://asset.localhost https:",
+        "font-src": "'self' data:",
+        "connect-src": "ipc: http://ipc.localhost https://raw.githubusercontent.com https://oauth2.googleapis.com",
+        "frame-src": "tabularis-plugin: http://tabularis-plugin.localhost",
+        "object-src": "'none'",
+        "base-uri": "'self'",
+        "form-action": "'none'"
+      },
+      "dangerousDisableAssetCspModification": [
+        "style-src"
+      ],
+      "assetProtocol": {
+        "enable": true,
+        "scope": [
+          "$APPDATA/connection-icons/**"
+        ]
+      }
+    }
+  },
+  "bundle": {
+    "createUpdaterArtifacts": true,
+    "active": true,
+    "category": "DeveloperTool",
+    "targets": "all",
+    "resources": {
+      "../packages/web-ui/dist/": "web-ui/"
+    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/64x64.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "linux": {
+      "deb": {
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libsecret-1-0"
+        ],
+        "desktopTemplate": "linux/tabularis.desktop"
+      },
+      "rpm": {
+        "desktopTemplate": "linux/tabularis.desktop"
+      },
+      "appimage": {
+        "bundleMediaFramework": false
+      }
+    },
+    "windows": {
+      "nsis": {
+        "installerHooks": "windows/open-with.nsh"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/TabularisDB/tabularis/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDY0NzY0QjNEQjI4QjFEQjcKUldTM0hZdXlQVXQyWkRYdmRJOEJhVEpYTit2VXRYS0drTit1bmthSHVzcWlQK09Wb2l5cVpOWXAK"
+    },
+    "deep-link": {
+      "desktop": {
+        "schemes": [
+          "tabularis"
+        ]
+      }
+    }
+  }
+}
