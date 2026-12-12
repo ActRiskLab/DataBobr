@@ -8,6 +8,47 @@ use std::sync::Mutex;
 
 static CONNECTIONS_FILE_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
+pub const ALLOW_PLAINTEXT_SECRETS_ENV: &str = "DATABOBR_ALLOW_PLAINTEXT_SECRETS";
+
+/// Returns `true` only when `DATABOBR_ALLOW_PLAINTEXT_SECRETS=1` is explicitly
+/// set in the environment.
+pub fn allow_plaintext_secrets() -> bool {
+    allow_plaintext_secrets_by(std::env::var(ALLOW_PLAINTEXT_SECRETS_ENV).ok().as_deref())
+}
+
+pub(crate) fn allow_plaintext_secrets_by(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+pub(crate) fn plaintext_secrets_disabled_error() -> String {
+    format!(
+        "Plaintext credential storage in config files is disabled. Enable keychain storage or \
+         configure TABULARIS_SECRET_STORE=file (AES-GCM encrypted secrets.enc.json), or set \
+         {ALLOW_PLAINTEXT_SECRETS_ENV}=1 to allow plaintext credentials."
+    )
+}
+
+pub(crate) fn secret_store_unavailable_error(detail: Option<&str>) -> String {
+    match detail.map(str::trim).filter(|d| !d.is_empty()) {
+        Some(detail) => format!(
+            "Failed to save credentials to the OS keychain / secret store ({detail}). Plaintext \
+             fallback is disabled; configure TABULARIS_SECRET_STORE=file to use AES-GCM encrypted \
+             secrets.enc.json."
+        ),
+        None => "OS keychain / secret store is unavailable and plaintext fallback is disabled. \
+                 Configure TABULARIS_SECRET_STORE=file to use AES-GCM encrypted secrets.enc.json."
+            .to_string(),
+    }
+}
+
+pub(crate) fn has_non_empty_plaintext_secret(params: &ConnectionParams) -> bool {
+    let has_non_empty = |opt: &Option<String>| opt.as_deref().is_some_and(|v| !v.is_empty());
+    has_non_empty(&params.password)
+        || has_non_empty(&params.ssh_password)
+        || has_non_empty(&params.ssh_key_passphrase)
+        || has_non_empty(&params.connection_uri)
+}
+
 fn connections_file_lock() -> std::sync::MutexGuard<'static, ()> {
     CONNECTIONS_FILE_LOCK
         .lock()
@@ -81,6 +122,14 @@ pub fn save_connections_file(path: &Path, file: &ConnectionsFile) -> Result<(), 
 /// Writes `connections.json` without acquiring [`CONNECTIONS_FILE_LOCK`].
 /// Call only while the lock is already held.
 pub(crate) fn write_connections_file(path: &Path, file: &ConnectionsFile) -> Result<(), String> {
+    write_connections_file_with_policy(path, file, allow_plaintext_secrets())
+}
+
+fn write_connections_file_with_policy(
+    path: &Path,
+    file: &ConnectionsFile,
+    allow_plaintext: bool,
+) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.exists() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -100,7 +149,12 @@ pub(crate) fn write_connections_file(path: &Path, file: &ConnectionsFile) -> Res
             c.params.password = None;
             if c.params.save_in_keychain.unwrap_or(false) {
                 c.params.ssh_password = None;
+                c.params.ssh_key_passphrase = None;
+                c.params.connection_uri = None;
             }
+        }
+        if !allow_plaintext && has_non_empty_plaintext_secret(&c.params) {
+            return Err(plaintext_secrets_disabled_error());
         }
         connections_to_save.push(c);
     }
@@ -149,9 +203,9 @@ pub fn write_private_file(path: &Path, contents: impl AsRef<[u8]>) -> Result<(),
 }
 
 /// Keeps connection secrets out of the config file after a successful keychain
-/// write. When the keychain is unavailable, the secrets stay on `params` and
-/// `save_in_keychain` is cleared so the file is the source of truth and the
-/// save can still succeed.
+/// write. Plaintext fallback is disabled unless `DATABOBR_ALLOW_PLAINTEXT_SECRETS=1`
+/// is explicitly set; prefer [`try_apply_secret_persistence`] so failures abort
+/// cleanly.
 pub fn apply_secret_persistence(params: &mut ConnectionParams, keychain_stored: bool) {
     if params.credential_profile_id.is_some() {
         params.password = None;
@@ -163,8 +217,46 @@ pub fn apply_secret_persistence(params: &mut ConnectionParams, keychain_stored: 
         params.password = None;
         params.ssh_password = None;
         params.ssh_key_passphrase = None;
-    } else {
+    } else if allow_plaintext_secrets() {
         params.save_in_keychain = Some(false);
+    }
+}
+
+/// Fail-closed credential persistence gate for `ConnectionParams`.
+///
+/// Strips secrets once stored in the secret store. When `save_in_keychain` is
+/// disabled while non-empty secrets are present, or when `keychain_stored` is
+/// `false`, fails closed with a clear error advising `TABULARIS_SECRET_STORE=file`
+/// unless `DATABOBR_ALLOW_PLAINTEXT_SECRETS=1` is set and `save_in_keychain` was
+/// disabled.
+pub fn try_apply_secret_persistence(
+    params: &mut ConnectionParams,
+    keychain_stored: bool,
+) -> Result<(), String> {
+    try_apply_secret_persistence_with_policy(params, keychain_stored, allow_plaintext_secrets())
+}
+
+fn try_apply_secret_persistence_with_policy(
+    params: &mut ConnectionParams,
+    keychain_stored: bool,
+    allow_plaintext: bool,
+) -> Result<(), String> {
+    if params.credential_profile_id.is_some() {
+        params.password = None;
+    }
+    if !params.save_in_keychain.unwrap_or(false) {
+        if !allow_plaintext && has_non_empty_plaintext_secret(params) {
+            return Err(plaintext_secrets_disabled_error());
+        }
+        return Ok(());
+    }
+    if keychain_stored {
+        params.password = None;
+        params.ssh_password = None;
+        params.ssh_key_passphrase = None;
+        Ok(())
+    } else {
+        Err(secret_store_unavailable_error(None))
     }
 }
 
@@ -333,3 +425,107 @@ fn atomic_private_write(path: &Path, contents: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 #[path = "persistence_atomic_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod fail_closed_tests {
+    use super::*;
+
+    fn conn_with_secrets(save_in_keychain: Option<bool>) -> SavedConnection {
+        SavedConnection {
+            id: "conn-fc".to_string(),
+            name: "fc".to_string(),
+            params: ConnectionParams {
+                driver: "postgres".to_string(),
+                password: Some("db-secret".to_string()),
+                ssh_password: Some("ssh-secret".to_string()),
+                save_in_keychain,
+                ..ConnectionParams::default()
+            },
+            plugin_secret_keys: Vec::new(),
+            group_id: None,
+            sort_order: None,
+            detect_json_in_text_columns: None,
+            appearance: None,
+            tag_ids: None,
+            environment: None,
+            managed: false,
+        }
+    }
+
+    #[test]
+    fn allow_plaintext_secrets_requires_exact_one() {
+        assert!(!allow_plaintext_secrets_by(None));
+        for disabled in ["", "0", "false", "no", "true", "yes"] {
+            assert!(!allow_plaintext_secrets_by(Some(disabled)), "{disabled:?}");
+        }
+        assert!(allow_plaintext_secrets_by(Some("1")));
+        assert!(allow_plaintext_secrets_by(Some(" 1 ")));
+    }
+
+    #[test]
+    fn write_connections_file_rejects_plaintext_secrets_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connections.json");
+        for flag in [Some(false), None] {
+            let file = ConnectionsFile {
+                connections: vec![conn_with_secrets(flag)],
+                ..ConnectionsFile::default()
+            };
+            let err = write_connections_file_with_policy(&path, &file, false).unwrap_err();
+            assert!(err.contains("TABULARIS_SECRET_STORE=file"));
+            assert!(err.contains("secrets.enc.json"));
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn write_connections_file_allows_empty_secrets_or_keychain_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connections.json");
+
+        let keychain_file = ConnectionsFile {
+            connections: vec![conn_with_secrets(Some(true))],
+            ..ConnectionsFile::default()
+        };
+        write_connections_file_with_policy(&path, &keychain_file, false).unwrap();
+        let disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!disk.contains("db-secret"));
+        assert!(!disk.contains("ssh-secret"));
+
+        let mut no_secret = conn_with_secrets(Some(false));
+        no_secret.params.password = None;
+        no_secret.params.ssh_password = Some(String::new());
+        let empty_file = ConnectionsFile {
+            connections: vec![no_secret],
+            ..ConnectionsFile::default()
+        };
+        write_connections_file_with_policy(&path, &empty_file, false).unwrap();
+    }
+
+    #[test]
+    fn write_connections_file_allows_plaintext_only_when_opted_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connections.json");
+        let file = ConnectionsFile {
+            connections: vec![conn_with_secrets(Some(false))],
+            ..ConnectionsFile::default()
+        };
+        write_connections_file_with_policy(&path, &file, true).unwrap();
+        let disk = std::fs::read_to_string(&path).unwrap();
+        assert!(disk.contains("db-secret"));
+        assert!(disk.contains("ssh-secret"));
+    }
+
+    #[test]
+    fn try_apply_secret_persistence_fails_closed_on_missing_or_failed_store() {
+        let mut params = conn_with_secrets(Some(true)).params;
+        let err = try_apply_secret_persistence_with_policy(&mut params, false, false).unwrap_err();
+        assert!(err.contains("TABULARIS_SECRET_STORE=file"));
+        assert_eq!(params.save_in_keychain, Some(true));
+
+        let mut disabled_params = conn_with_secrets(Some(false)).params;
+        let err = try_apply_secret_persistence_with_policy(&mut disabled_params, false, false)
+            .unwrap_err();
+        assert!(err.contains("TABULARIS_SECRET_STORE=file"));
+    }
+}

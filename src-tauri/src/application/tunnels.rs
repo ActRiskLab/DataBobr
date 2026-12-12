@@ -1048,15 +1048,58 @@ fn persist_ssh_input(
     previous: Option<&SshConnection>,
 ) -> Result<SshConnection, String> {
     let keychain = ssh.save_in_keychain.unwrap_or(false);
+    let plaintext_password = (!keychain)
+        .then(|| {
+            ssh.password
+                .as_ref()
+                .cloned()
+                .or_else(|| previous.and_then(|value| value.password.clone()))
+        })
+        .flatten();
+    let plaintext_passphrase = (!keychain)
+        .then(|| {
+            ssh.key_passphrase
+                .as_ref()
+                .cloned()
+                .or_else(|| previous.and_then(|value| value.key_passphrase.clone()))
+        })
+        .flatten();
+
     if keychain {
-        set_secret(runtime, &id, SSH_SECRET_SUFFIX, ssh.password.as_deref())?;
-        set_secret(
+        let prev_password = runtime.secrets.get(&secret_account(&id, SSH_SECRET_SUFFIX))?;
+        if let Err(error) = set_secret(runtime, &id, SSH_SECRET_SUFFIX, ssh.password.as_deref()) {
+            return Err(crate::persistence::secret_store_unavailable_error(Some(
+                &error,
+            )));
+        }
+        if let Err(error) = set_secret(
             runtime,
             &id,
             SSH_PASSPHRASE_SUFFIX,
             ssh.key_passphrase.as_deref(),
-        )?;
+        ) {
+            let _ = match prev_password {
+                Some(prev) => runtime
+                    .secrets
+                    .set(&secret_account(&id, SSH_SECRET_SUFFIX), &prev),
+                None => runtime
+                    .secrets
+                    .delete(&secret_account(&id, SSH_SECRET_SUFFIX)),
+            };
+            return Err(crate::persistence::secret_store_unavailable_error(Some(
+                &error,
+            )));
+        }
     } else {
+        let has_plaintext_secret = plaintext_password
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+            || plaintext_passphrase
+                .as_deref()
+                .is_some_and(|value| !value.is_empty());
+        if has_plaintext_secret && !crate::persistence::allow_plaintext_secrets() {
+            return Err(crate::persistence::plaintext_secrets_disabled_error());
+        }
         runtime
             .secrets
             .delete(&secret_account(&id, SSH_SECRET_SUFFIX))?;
@@ -1071,19 +1114,9 @@ fn persist_ssh_input(
         port: ssh.port,
         user: ssh.user,
         auth_type: Some(ssh.auth_type),
-        password: (!keychain)
-            .then(|| {
-                ssh.password
-                    .or_else(|| previous.and_then(|value| value.password.clone()))
-            })
-            .flatten(),
+        password: plaintext_password,
         key_file: ssh.key_file,
-        key_passphrase: (!keychain)
-            .then(|| {
-                ssh.key_passphrase
-                    .or_else(|| previous.and_then(|value| value.key_passphrase.clone()))
-            })
-            .flatten(),
+        key_passphrase: plaintext_passphrase,
         allow_passphrase_prompt: ssh.allow_passphrase_prompt,
         save_in_keychain: ssh.save_in_keychain,
     })
@@ -1261,3 +1294,137 @@ fn json(value: impl Serialize) -> Result<Value, String> {
 #[cfg(test)]
 #[path = "tunnels_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod fail_closed_tests {
+    use super::*;
+    use crate::runtime::events::NoopRuntimeEvents;
+    use crate::runtime::paths::FixedRuntimePaths;
+    use crate::runtime::secrets::RuntimeSecrets;
+
+    #[derive(Default)]
+    struct FailingSshSecrets {
+        values: Mutex<HashMap<String, String>>,
+        fail_suffix: Option<&'static str>,
+    }
+
+    impl RuntimeSecrets for FailingSshSecrets {
+        fn get(&self, account: &str) -> Result<Option<String>, String> {
+            Ok(self.values.lock().unwrap().get(account).cloned())
+        }
+
+        fn set(&self, account: &str, secret: &str) -> Result<(), String> {
+            if self
+                .fail_suffix
+                .is_some_and(|suffix| account.ends_with(suffix))
+            {
+                return Err("Keychain unavailable".to_string());
+            }
+            self.values
+                .lock()
+                .unwrap()
+                .insert(account.to_string(), secret.to_string());
+            Ok(())
+        }
+
+        fn delete(&self, account: &str) -> Result<(), String> {
+            self.values.lock().unwrap().remove(account);
+            Ok(())
+        }
+    }
+
+    fn runtime_with(secrets: Arc<dyn RuntimeSecrets>) -> (tempfile::TempDir, RuntimeContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = RuntimeContext::new(
+            Arc::new(FixedRuntimePaths::new(
+                dir.path().to_path_buf(),
+                dir.path().to_path_buf(),
+            )),
+            Arc::new(NoopRuntimeEvents),
+            secrets,
+        );
+        (dir, runtime)
+    }
+
+    #[test]
+    fn save_ssh_connection_fails_closed_when_plaintext_requested() {
+        let (_dir, runtime) = runtime_with(Arc::new(FailingSshSecrets::default()));
+        let err = save_ssh_connection(
+            &runtime,
+            "Bastion".to_string(),
+            SshConnectionInput {
+                host: "bastion.internal".to_string(),
+                port: 22,
+                user: "ops".to_string(),
+                auth_type: "password".to_string(),
+                password: Some("ssh-secret".to_string()),
+                key_file: None,
+                key_passphrase: None,
+                allow_passphrase_prompt: Some(false),
+                save_in_keychain: Some(false),
+            },
+            false,
+        )
+        .unwrap_err();
+
+        assert!(err.contains("TABULARIS_SECRET_STORE=file"));
+        assert!(err.contains("secrets.enc.json"));
+        assert!(!ssh_path(&runtime).exists());
+    }
+
+    #[test]
+    fn save_ssh_connection_fails_closed_and_rolls_back_when_secret_store_fails() {
+        let secrets = Arc::new(FailingSshSecrets {
+            values: Mutex::new(HashMap::new()),
+            fail_suffix: Some(":ssh_passphrase"),
+        });
+        let (_dir, runtime) = runtime_with(secrets.clone());
+
+        let err = save_ssh_connection(
+            &runtime,
+            "Bastion".to_string(),
+            SshConnectionInput {
+                host: "bastion.internal".to_string(),
+                port: 22,
+                user: "ops".to_string(),
+                auth_type: "ssh_key".to_string(),
+                password: Some("ssh-secret".to_string()),
+                key_file: Some("/home/ops/.ssh/id_ed25519".to_string()),
+                key_passphrase: Some("passphrase".to_string()),
+                allow_passphrase_prompt: Some(false),
+                save_in_keychain: Some(true),
+            },
+            false,
+        )
+        .unwrap_err();
+
+        assert!(err.contains("TABULARIS_SECRET_STORE=file"));
+        assert!(!ssh_path(&runtime).exists());
+        assert!(secrets.values.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn save_ssh_connection_allows_keychain_off_when_no_secret_provided() {
+        let (_dir, runtime) = runtime_with(Arc::new(FailingSshSecrets::default()));
+        let saved = save_ssh_connection(
+            &runtime,
+            "KeyOnly".to_string(),
+            SshConnectionInput {
+                host: "bastion.internal".to_string(),
+                port: 22,
+                user: "ops".to_string(),
+                auth_type: "ssh_key".to_string(),
+                password: None,
+                key_file: Some("/home/ops/.ssh/id_ed25519".to_string()),
+                key_passphrase: None,
+                allow_passphrase_prompt: Some(true),
+                save_in_keychain: Some(false),
+            },
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(saved.name, "KeyOnly");
+        assert!(ssh_path(&runtime).exists());
+    }
+}

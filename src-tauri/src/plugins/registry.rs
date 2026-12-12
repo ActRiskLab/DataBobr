@@ -8,6 +8,28 @@ use crate::plugins::tabularium;
 /// in `config.json`. Operators can override via `tabularium_registry_url`.
 pub const DEFAULT_TABULARIUM_URL: &str = "https://registry.tabularis.dev";
 
+/// Environment switch controlling DataBobr's air-gap offline default.
+/// Offline mode is enabled by default (`true`); remote registry and
+/// auto-install requests are only permitted when set to `"0"`, `"false"`,
+/// `"no"`, or `"off"` (case-insensitive).
+pub const OFFLINE_MODE_ENV: &str = "DATABOBR_OFFLINE_MODE";
+
+/// Pure evaluation of [`OFFLINE_MODE_ENV`]. Defaults to `true` (offline)
+/// unless explicitly disabled with `"0"`, `"false"`, `"no"`, or `"off"`.
+pub(crate) fn is_offline_mode_by(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    })
+}
+
+/// Returns `true` when DataBobr is in air-gapped offline mode (the default).
+pub fn is_offline_mode() -> bool {
+    is_offline_mode_by(std::env::var(OFFLINE_MODE_ENV).ok().as_deref())
+}
+
 /// Resolved action for a deeplink/install decision, derived from the installed
 /// version vs the target version.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -230,6 +252,20 @@ pub fn get_current_platform() -> String {
 /// full release list — the rest of the install pipeline (frontend cards,
 /// version picker, asset resolution) needs `releases[].assets` populated.
 pub async fn fetch_tabularium_registry(base_url: &str) -> Result<PluginRegistry, String> {
+    fetch_tabularium_registry_with_offline(base_url, is_offline_mode()).await
+}
+
+pub(crate) async fn fetch_tabularium_registry_with_offline(
+    base_url: &str,
+    offline: bool,
+) -> Result<PluginRegistry, String> {
+    if offline {
+        log::debug!("Offline mode active; skipping Tabularium registry fetch from {base_url}");
+        return Ok(PluginRegistry {
+            schema_version: 1,
+            plugins: Vec::new(),
+        });
+    }
     let list = tabularium::fetch_plugin_list(base_url).await?;
 
     // Fetch every plugin's detail concurrently instead of N sequential
@@ -273,6 +309,23 @@ pub async fn resolve_tabularium_asset(
     version: &str,
     platform: &str,
 ) -> Result<TabulariumAssetResolution, String> {
+    resolve_tabularium_asset_with_offline(base_url, slug, version, platform, is_offline_mode())
+        .await
+}
+
+pub(crate) async fn resolve_tabularium_asset_with_offline(
+    base_url: &str,
+    slug: &str,
+    version: &str,
+    platform: &str,
+    offline: bool,
+) -> Result<TabulariumAssetResolution, String> {
+    if offline {
+        return Err(format!(
+            "Offline mode is active; cannot resolve plugin '{slug}' from {base_url} \
+             (set {OFFLINE_MODE_ENV}=false to enable network access)"
+        ));
+    }
     tabularium::resolve_asset(base_url, slug, version, platform).await
 }
 
@@ -324,5 +377,43 @@ mod tests {
             classify_install(Some("weird"), "other"),
             InstallAction::Update
         );
+    }
+
+    #[test]
+    fn offline_mode_defaults_to_true_and_requires_explicit_opt_out() {
+        assert!(is_offline_mode_by(None));
+        for still_offline in ["", "   ", "1", "true", "TRUE", "yes", "on", "unknown"] {
+            assert!(
+                is_offline_mode_by(Some(still_offline)),
+                "{still_offline:?} must remain offline"
+            );
+        }
+        for online in ["0", "false", "FALSE", " false ", "no", "NO", "off", "OFF"] {
+            assert!(
+                !is_offline_mode_by(Some(online)),
+                "{online:?} must enable online mode"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_tabularium_registry_short_circuits_without_network_io() {
+        let reg = fetch_tabularium_registry_with_offline("http://127.0.0.1:0", true)
+            .await
+            .expect("offline registry fetch returns empty cleanly");
+        assert!(reg.plugins.is_empty());
+        assert_eq!(reg.schema_version, 1);
+
+        let err = resolve_tabularium_asset_with_offline(
+            "http://127.0.0.1:0",
+            "postgresql",
+            "1.0.0",
+            "linux-x64",
+            true,
+        )
+        .await
+        .err()
+        .expect("offline asset resolution must fail closed");
+        assert!(err.contains("Offline mode"));
     }
 }

@@ -208,7 +208,15 @@ fn ssh_tests_restore_inline_plaintext_secrets_from_saved_database_connections() 
         }],
         ..crate::models::ConnectionsFile::default()
     };
-    crate::persistence::save_connections_file(&runtime.paths.connections_file(), &file).unwrap();
+    // Seed pre-existing legacy fixture directly on disk without going through the fail-closed saver.
+    if let Some(parent) = runtime.paths.connections_file().parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(
+        &runtime.paths.connections_file(),
+        serde_json::to_string_pretty(&file).unwrap(),
+    )
+    .unwrap();
     let mut test = SshTestParams {
         host: "bastion.example.com".to_string(),
         port: 22,

@@ -13,7 +13,7 @@
 use super::*;
 use crate::application::read_only::WRITE_BLOCKED;
 use crate::drivers::driver_trait::SqlDialect;
-use crate::models::DatabaseSelection;
+use crate::models::{AccessMode, DatabaseSelection};
 use crate::plugins::driver::{test_driver_with_manifest, test_manifest};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -97,24 +97,37 @@ async fn document_store(id: &str, read_only_queries: bool) -> Plugin {
     Plugin { calls }
 }
 
-/// Registers a SQL plugin without a dedicated protected-query RPC.
-async fn sql_plugin(id: &str, readonly: bool) -> Plugin {
+/// Registers a SQL plugin with configurable dialect and read-only capabilities.
+async fn sql_plugin_with(
+    id: &str,
+    dialect: SqlDialect,
+    readonly: bool,
+    read_only_queries: bool,
+) -> Plugin {
     let calls = Calls::default();
     let log = calls.clone();
     let mut manifest = test_manifest();
     manifest.id = id.to_string();
-    manifest.capabilities.sql_dialect = Some(SqlDialect::Sqlite);
+    manifest.capabilities.sql_dialect = Some(dialect);
     manifest.capabilities.readonly = readonly;
+    manifest.capabilities.read_only_queries = read_only_queries;
     let driver = test_driver_with_manifest(manifest, move |rpc| {
         let query = rpc.params["query"].as_str().unwrap_or_default().to_string();
         log.lock().unwrap().push((rpc.method.clone(), query));
         match rpc.method.as_str() {
-            "execute_query" => Ok(json!({ "columns": ["n"], "rows": [[1]], "affected_rows": 0 })),
+            "execute_query" | "execute_read_only_query" => {
+                Ok(json!({ "columns": ["n"], "rows": [[1]], "affected_rows": 0 }))
+            }
             other => Err(format!("unexpected method {other}")),
         }
     });
     crate::drivers::registry::register_driver(driver).await;
     Plugin { calls }
+}
+
+/// Registers a SQL plugin without a dedicated protected-query RPC.
+async fn sql_plugin(id: &str, readonly: bool) -> Plugin {
+    sql_plugin_with(id, SqlDialect::Sqlite, readonly, false).await
 }
 
 /// Reports different read-only capabilities for databases on one connection.
@@ -250,6 +263,8 @@ async fn read_only_policies_hold_for_plugins_that_classify_their_own_language() 
     let classifier_only = document_store(CLASSIFIER_ONLY, false).await;
     let legacy = sql_plugin(LEGACY_SQL, false).await;
     let readonly = sql_plugin("intrinsic-ro", true).await;
+    let pg_guarded = sql_plugin_with("pg-guarded", SqlDialect::Postgres, false, true).await;
+    let mssql_unguarded = sql_plugin_with("mssql-unguarded", SqlDialect::Mssql, false, false).await;
 
     mcp_read_only_mode(&guarded).await;
     saved_read_only_connection(&guarded).await;
@@ -259,6 +274,7 @@ async fn read_only_policies_hold_for_plugins_that_classify_their_own_language() 
     legacy_sql_plugins(&legacy).await;
     intrinsically_read_only_connections(&readonly).await;
     readonly_policy_uses_selected_database(&database_scoped_plugin().await).await;
+    access_modes_enforcement(&pg_guarded, &mssql_unguarded).await;
 }
 
 /// The MCP read-only mode, on a connection that is itself writable.
@@ -575,16 +591,23 @@ async fn readonly_policy_uses_selected_database(plugin: &Plugin) {
     );
 }
 
-/// A plugin that declares none of the new capabilities behaves as it did.
+/// A plugin without `read_only_queries` fails closed in ReadOnly mode rather
+/// than silently falling back to `execute_query`, while still allowing writes
+/// when configured as writable.
 async fn legacy_sql_plugins(plugin: &Plugin) {
     let config = app_config(true, "off");
 
     let read = run_query(&config, plugin, "legacy-sql", "SELECT 1").await;
-    assert!(read.text("legacy sql: read").contains('1'));
-    assert_eq!(
-        read.methods(),
-        ["execute_query"],
-        "no classify_query, no protected RPC, and no error for the missing one"
+    assert!(
+        read.error("legacy sql: read without read_only_queries")
+            .contains("does not support protected read-only queries"),
+        "{:?}",
+        read.result
+    );
+    assert!(
+        read.calls.is_empty(),
+        "must fail closed without falling back to execute_query: {:?}",
+        read.calls
     );
 
     let write = run_query(&config, plugin, "legacy-sql", "DELETE FROM items").await;
@@ -602,6 +625,156 @@ async fn legacy_sql_plugins(plugin: &Plugin) {
     assert_eq!(writable.methods(), ["execute_query"]);
 }
 
+async fn access_modes_enforcement(pg: &Plugin, mssql: &Plugin) {
+    heartbeat::clear().unwrap();
+    let default_cfg = AppConfig {
+        mcp_approval_timeout_seconds: Some(20),
+        mcp_preflight_explain: Some(false),
+        active_external_drivers: None,
+        ..Default::default()
+    };
+
+    // 1. ReadOnly: only clean reads via execute_read_only_query; TEMP/sandbox/DDL/DML/query_to_xml blocked.
+    let pg_read = run_query(&default_cfg, pg, "mode-pg-ro", "SELECT 1").await;
+    assert!(pg_read.result.is_ok());
+    assert_eq!(pg_read.methods(), ["execute_read_only_query"]);
+
+    for denied in [
+        "CREATE TEMP TABLE tmp_a (id INT)",
+        "INSERT INTO sandbox_1.t VALUES (1)",
+        "DELETE FROM public.users",
+        "SELECT query_to_xml('DELETE FROM users', false, true, '')",
+    ] {
+        let blocked = run_query(&default_cfg, pg, "mode-pg-ro", denied).await;
+        assert_eq!(blocked.audit.status, "blocked_readonly", "{denied}");
+        assert!(blocked.calls.is_empty(), "{denied}: {:?}", blocked.calls);
+    }
+
+    // MSSQL ReadOnly fails closed without falling back to execute_query.
+    let mssql_ro_read = run_query(&default_cfg, mssql, "mode-mssql-ro", "SELECT 1").await;
+    assert!(mssql_ro_read
+        .error("mssql read-only fails closed")
+        .contains("does not support protected read-only queries"));
+    assert!(mssql_ro_read.calls.is_empty());
+
+    // 2. SandboxWrite: reads, TEMP / #temp, and allowed sandbox_* writes run without prompting;
+    //    public / dm / unqualified writes are rejected immediately without prompting.
+    let pg_sb_read = run_query(&default_cfg, pg, "mode-pg-sandbox", "SELECT 1").await;
+    assert!(pg_sb_read.result.is_ok());
+    assert_eq!(pg_sb_read.methods(), ["execute_read_only_query"]);
+
+    for allowed_pg in [
+        "CREATE TEMP TABLE scratch (id INT)",
+        "INSERT INTO sandbox_1.items VALUES (1)",
+        "UPDATE SANDBOX_DEV.items SET v = 2",
+        "DROP TABLE sandbox_old.items",
+    ] {
+        let ok = run_query(&default_cfg, pg, "mode-pg-sandbox", allowed_pg).await;
+        assert!(ok.result.is_ok(), "{allowed_pg}: {:?}", ok.result);
+        assert_eq!(ok.methods(), ["execute_query"], "{allowed_pg}");
+    }
+    for denied_pg in [
+        "INSERT INTO public.items VALUES (1)",
+        "DELETE FROM dm.metrics",
+        "CREATE TABLE unschemaed (id INT)",
+    ] {
+        let blocked = run_query(&default_cfg, pg, "mode-pg-sandbox", denied_pg).await;
+        assert_eq!(blocked.audit.status, "blocked_readonly", "{denied_pg}");
+        assert!(blocked.calls.is_empty(), "{denied_pg}");
+    }
+
+    // MSSQL SandboxWrite: reads, #temp, and sandbox_* execute via execute_query; dbo/dm denied.
+    let mssql_read = run_query(&default_cfg, mssql, "mode-mssql-sandbox", "SELECT 1").await;
+    assert!(mssql_read.result.is_ok());
+    assert_eq!(mssql_read.methods(), ["execute_query"]);
+
+    for allowed_mssql in [
+        "CREATE TABLE #tmp_ids (id INT)",
+        "INSERT INTO #tmp_ids VALUES (1)",
+        "INSERT INTO sandbox_1.items VALUES (1)",
+    ] {
+        let ok = run_query(&default_cfg, mssql, "mode-mssql-sandbox", allowed_mssql).await;
+        assert!(ok.result.is_ok(), "{allowed_mssql}: {:?}", ok.result);
+        assert_eq!(ok.methods(), ["execute_query"]);
+    }
+    let denied_mssql = run_query(&default_cfg, mssql, "mode-mssql-sandbox", "DELETE FROM dbo.users").await;
+    assert_eq!(denied_mssql.audit.status, "blocked_readonly");
+    assert!(denied_mssql.calls.is_empty());
+
+    // 3. ApproveForMe: clean reads & matching sandbox writes run autonomously;
+    //    other writes route through ai_approval.
+    let approve_read = run_query(&default_cfg, pg, "mode-pg-approve", "SELECT 1").await;
+    assert!(approve_read.result.is_ok());
+    assert_eq!(approve_read.methods(), ["execute_read_only_query"]);
+
+    let approve_sb = run_query(
+        &default_cfg,
+        pg,
+        "mode-pg-approve",
+        "INSERT INTO sandbox_1.items VALUES (1)",
+    )
+    .await;
+    assert!(approve_sb.result.is_ok());
+    assert_eq!(approve_sb.methods(), ["execute_query"]);
+
+    let approve_prompt = run_query(
+        &default_cfg,
+        pg,
+        "mode-pg-approve",
+        "DELETE FROM public.users",
+    )
+    .await;
+    assert!(approve_prompt
+        .error("approve_for_me routes non-sandbox write to approval")
+        .contains("not running"));
+    assert_eq!(approve_prompt.audit.status, "host_unavailable");
+    assert!(approve_prompt.calls.is_empty());
+
+    // 4. FullAccess: downgraded to ApproveForMe when allow_mcp_full_access is false
+    //    (even if mcp_approval_mode == "off"), and executes directly when true.
+    let mut cfg_no_full = app_config(false, "off");
+    cfg_no_full.allow_mcp_full_access = false;
+    let downgraded = run_query(
+        &cfg_no_full,
+        pg,
+        "mode-pg-full",
+        "DELETE FROM public.users",
+    )
+    .await;
+    assert!(downgraded
+        .error("full_access without allow_mcp_full_access must downgrade to ApproveForMe")
+        .contains("not running"));
+    assert_eq!(downgraded.audit.status, "host_unavailable");
+    assert!(downgraded.calls.is_empty());
+
+    let approved = approver(None);
+    let downgraded_approved = run_query(
+        &cfg_no_full,
+        pg,
+        "mode-pg-full",
+        "DELETE FROM public.users",
+    )
+    .await;
+    approved.await.unwrap();
+    assert!(downgraded_approved.result.is_ok());
+    assert_eq!(downgraded_approved.methods(), ["execute_query"]);
+    assert!(downgraded_approved.audit.approval_id.is_some());
+
+    heartbeat::clear().unwrap();
+    let mut cfg_allow_full = default_cfg.clone();
+    cfg_allow_full.allow_mcp_full_access = true;
+    let full_ok = run_query(
+        &cfg_allow_full,
+        pg,
+        "mode-pg-full",
+        "DELETE FROM public.users",
+    )
+    .await;
+    assert!(full_ok.result.is_ok());
+    assert_eq!(full_ok.methods(), ["execute_query"]);
+    assert!(full_ok.audit.approval_id.is_none());
+}
+
 /// Re-runs this test in a child process whose storage is a fixture holding
 /// the saved connections, which MCP reads from the process-global location.
 async fn run_in_isolated_storage() {
@@ -610,7 +783,7 @@ async fn run_in_isolated_storage() {
     std::fs::create_dir(&config_dir).unwrap();
 
     use crate::models::McpApprovalMode::{All, Off, WritesOnly};
-    let connections: Vec<Value> = [
+    let mut connections: Vec<Value> = [
         ("doc", GUARDED, false, None),
         ("doc-saved-ro", GUARDED, true, None),
         ("classifier-only", CLASSIFIER_ONLY, false, None),
@@ -653,6 +826,47 @@ async fn run_in_isolated_storage() {
         })
     })
     .collect();
+
+    for (id, driver, access_mode, schemas) in [
+        ("mode-pg-ro", "pg-guarded", AccessMode::ReadOnly, vec![]),
+        (
+            "mode-pg-sandbox",
+            "pg-guarded",
+            AccessMode::SandboxWrite,
+            vec!["sandbox_*".to_string()],
+        ),
+        (
+            "mode-pg-approve",
+            "pg-guarded",
+            AccessMode::ApproveForMe,
+            vec!["sandbox_*".to_string()],
+        ),
+        ("mode-pg-full", "pg-guarded", AccessMode::FullAccess, vec![]),
+        (
+            "mode-mssql-ro",
+            "mssql-unguarded",
+            AccessMode::ReadOnly,
+            vec![],
+        ),
+        (
+            "mode-mssql-sandbox",
+            "mssql-unguarded",
+            AccessMode::SandboxWrite,
+            vec!["sandbox_*".to_string()],
+        ),
+    ] {
+        connections.push(json!({
+            "id": id,
+            "name": id,
+            "params": ConnectionParams {
+                driver: driver.to_string(),
+                database: DatabaseSelection::Single("app".into()),
+                access_mode: Some(access_mode),
+                allowed_write_schemas: schemas,
+                ..Default::default()
+            }
+        }));
+    }
     std::fs::write(
         config_dir.join("connections.json"),
         serde_json::to_vec(&connections).unwrap(),

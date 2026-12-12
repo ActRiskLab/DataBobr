@@ -147,6 +147,7 @@ aes-gcm = "0.10"
 # AES/MD5 decryption (DBeaver, Beekeeper) uses pure-Rust `aes` and `cbc` crates.
 plist = "1.7"
 roxmltree = "0.20"
+sqlparser = "0.53"
 
 # E2E only (optional): in-app WebDriver server driven by the tauri-wd CLI.
 # See the `e2e-testing` feature above. Not pulled into normal builds.
@@ -163,7 +164,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_JobObjects",
+    "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 # GTK dependencies for Wayland window title workaround (Linux only)

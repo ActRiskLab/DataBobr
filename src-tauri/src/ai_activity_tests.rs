@@ -2,10 +2,10 @@
 mod tests {
     use crate::ai_activity::{
         append_event_in, classify_query_kind, classify_query_kind_for_dialect, clear_in,
-        compute_or_rotate_session_id_in, load_session_state_in, read_events_in,
-        read_session_events_in, read_sessions_in, rotate_if_needed_in, save_session_state_in,
-        set_client_hint_in, strip_strings_and_comments, to_local_rfc3339, AiActivityEvent,
-        EventFilter, SessionState,
+        compute_or_rotate_session_id_in, is_allowed_sandbox_write, load_session_state_in,
+        read_events_in, read_session_events_in, read_sessions_in, rotate_if_needed_in,
+        save_session_state_in, set_client_hint_in, strip_strings_and_comments, to_local_rfc3339,
+        AiActivityEvent, EventFilter, SessionState,
     };
     use crate::drivers::driver_trait::SqlDialect;
     use std::path::Path;
@@ -1283,5 +1283,192 @@ mod tests {
         let events = read_events_in(tmp.path(), &EventFilter::default()).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].database, None);
+    }
+
+    // -----------------------------------------------------------------------
+    // AST hardening: query_to_xml* & side-effect functions + parse fail-closed
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn classify_blocks_query_to_xml_and_expanded_side_effect_functions() {
+        let pg = Some(SqlDialect::Postgres);
+        let mssql = Some(SqlDialect::Mssql);
+
+        for sql in [
+            "SELECT query_to_xml('DELETE FROM users', false, true, '')",
+            "SELECT pg_catalog.query_to_xml('DROP TABLE users', false, true, '')",
+            "SELECT \"query_to_xml\"('SELECT 1', true, false, '')",
+            "SELECT query_to_xmlschema('SELECT * FROM users', false, true, '')",
+            "SELECT query_to_xml_and_xmlschema('SELECT * FROM users', false, true, '')",
+            "SELECT table_to_xml('users', false, true, '')",
+            "SELECT table_to_xmlschema('users', false, true, '')",
+            "SELECT cursor_to_xml('c', 10, false, true, '')",
+            "SELECT cursor_to_xmlschema('c', false, true, '')",
+            "WITH x AS (SELECT query_to_xml('DELETE FROM t', true, false, '') AS xml) SELECT * FROM x",
+            "SELECT * FROM (SELECT table_to_xml('users', false, true, '')) sub",
+            "SELECT 1 WHERE EXISTS (SELECT 1 FROM pg_stat_activity WHERE query_to_xml('SELECT 1', true, false, '') IS NOT NULL)",
+            "VALUES (query_to_xml('SELECT 1', true, false, ''))",
+            "EXPLAIN ANALYZE SELECT query_to_xml('DELETE FROM t', true, false, '')",
+        ] {
+            assert_ne!(
+                classify_query_kind_for_dialect(sql, pg),
+                "select",
+                "PG AST hardening must block: {sql}"
+            );
+            assert_ne!(
+                classify_query_kind(sql),
+                "select",
+                "Generic AST hardening must block: {sql}"
+            );
+        }
+
+        for sql in [
+            "SELECT xp_cmdshell('whoami')",
+            "SELECT master.dbo.xp_cmdshell('dir')",
+            "SELECT sp_oacreate('WScript.Shell', @out)",
+            "SELECT * FROM openrowset('SQLNCLI', 'Server=.;Trusted_Connection=yes;', 'SELECT 1')",
+            "SELECT * FROM opendatasource('SQLNCLI', 'Data Source=.;Integrated Security=SSPI')",
+        ] {
+            assert_ne!(
+                classify_query_kind_for_dialect(sql, mssql),
+                "select",
+                "MSSQL AST hardening must block: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_fails_closed_on_unparseable_select_syntax() {
+        assert_eq!(
+            classify_query_kind_for_dialect("SELECT FROM WHERE", Some(SqlDialect::Postgres)),
+            "unknown"
+        );
+        assert_eq!(
+            classify_query_kind_for_dialect("SELECT (1 +", Some(SqlDialect::Mssql)),
+            "unknown"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Sandbox write target analysis
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn sandbox_write_allows_reads_and_temp_tables() {
+        let empty: Vec<String> = vec![];
+
+        // Clean reads are always allowed in sandbox_write.
+        assert!(is_allowed_sandbox_write(
+            "SELECT id, name FROM public.users WHERE id = 1",
+            "postgres",
+            &empty
+        ));
+
+        // PostgreSQL / Greenplum TEMP / TEMPORARY tables & pg_temp.
+        assert!(is_allowed_sandbox_write(
+            "CREATE TEMP TABLE scratch_ids (id INT)",
+            "postgres",
+            &empty
+        ));
+        assert!(is_allowed_sandbox_write(
+            "CREATE TEMPORARY TABLE scratch_copy AS SELECT id FROM public.users",
+            "postgresql",
+            &empty
+        ));
+        assert!(is_allowed_sandbox_write(
+            "INSERT INTO pg_temp.scratch_ids VALUES (1)",
+            "postgres",
+            &empty
+        ));
+
+        // MSSQL #temp tables.
+        assert!(is_allowed_sandbox_write(
+            "CREATE TABLE #tmp_ids (id INT)",
+            "mssql",
+            &empty
+        ));
+        assert!(is_allowed_sandbox_write(
+            "INSERT INTO #tmp_ids VALUES (1)",
+            "mssql",
+            &empty
+        ));
+        assert!(is_allowed_sandbox_write(
+            "UPDATE #tmp_ids SET id = 2 WHERE id = 1",
+            "mssql",
+            &empty
+        ));
+        assert!(is_allowed_sandbox_write(
+            "DELETE FROM #tmp_ids WHERE id = 1",
+            "mssql",
+            &empty
+        ));
+        assert!(is_allowed_sandbox_write(
+            "DROP TABLE #tmp_ids",
+            "mssql",
+            &empty
+        ));
+        // Global ##temp tables are NOT session-local and must be denied without schema.
+        assert!(!is_allowed_sandbox_write(
+            "CREATE TABLE ##global_tmp (id INT)",
+            "mssql",
+            &empty
+        ));
+    }
+
+    #[test]
+    fn sandbox_write_enforces_schema_whitelist_and_wildcards() {
+        let allowed = vec!["sandbox_*".to_string(), "work_area".to_string()];
+
+        // Allowed schema writes (exact & wildcard, case-insensitive).
+        for sql in [
+            "INSERT INTO sandbox_dev.orders (id) VALUES (1)",
+            "INSERT INTO SANDBOX_ANALYTICS.orders SELECT * FROM public.orders",
+            "WITH src AS (SELECT 1 AS id) INSERT INTO sandbox_1.orders SELECT * FROM src",
+            "UPDATE sandbox_1.orders SET status = 'done' FROM public.users WHERE orders.id = users.id",
+            "DELETE FROM sandbox_1.orders WHERE id = 5",
+            "MERGE INTO work_area.t USING public.s ON t.id = s.id WHEN MATCHED THEN DELETE",
+            "CREATE TABLE sandbox_1.staging (id INT)",
+            "CREATE VIEW work_area.v AS SELECT * FROM public.users",
+            "DROP TABLE sandbox_1.staging",
+            "ALTER TABLE sandbox_1.staging ADD COLUMN note TEXT",
+            "TRUNCATE TABLE sandbox_1.staging",
+            "SELECT * INTO sandbox_1.snapshot FROM public.users",
+        ] {
+            assert!(
+                is_allowed_sandbox_write(sql, "postgres", &allowed),
+                "expected sandbox_write to allow: {sql}"
+            );
+        }
+
+        // Denied writes: public, dm, unqualified, multi-target, rename-out, side effects, multi-stmt.
+        for sql in [
+            "INSERT INTO public.orders (id) VALUES (1)",
+            "UPDATE dm.metrics SET val = 0",
+            "DELETE FROM public.users",
+            "CREATE TABLE dm.new_tbl (id INT)",
+            "DROP TABLE public.users",
+            "ALTER TABLE dm.metrics ADD COLUMN x INT",
+            "TRUNCATE TABLE public.users",
+            // Unqualified targets fail closed.
+            "INSERT INTO orders (id) VALUES (1)",
+            "DELETE FROM orders",
+            "CREATE TABLE staging (id INT)",
+            "DROP TABLE staging",
+            "TRUNCATE TABLE staging",
+            // Partial match / multi-target must fail if any target is outside whitelist.
+            "TRUNCATE TABLE sandbox_1.staging, public.users",
+            "ALTER TABLE sandbox_1.staging RENAME TO public.users",
+            // Side-effect functions inside a sandbox write must be rejected.
+            "INSERT INTO sandbox_1.staging SELECT pg_read_file('/etc/passwd')",
+            "CREATE TABLE sandbox_1.staging AS SELECT query_to_xml('DELETE FROM users', false, true, '')",
+            // Multi-statement and unparseable SQL fail closed.
+            "INSERT INTO sandbox_1.staging VALUES (1); DROP TABLE public.users",
+            "INSERT INTO sandbox_1.staging GARBAGE",
+        ] {
+            assert!(
+                !is_allowed_sandbox_write(sql, "postgres", &allowed),
+                "expected sandbox_write to deny: {sql}"
+            );
+        }
     }
 }

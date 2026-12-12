@@ -25,7 +25,7 @@ use tokio_postgres::types::{ToSql, Type};
 use crate::binding::{bind_pg_value, BindOptions, TypedPgParam};
 use crate::client;
 use crate::client::ColumnTypeInfo;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 
 use crate::extract::extract_value_lossless;
@@ -44,6 +44,8 @@ use deadpool_postgres::Object as PgClient;
 struct CopySession {
     query: String,
     columns: Vec<Value>,
+    is_greenplum: bool,
+    pending_rows: VecDeque<Value>,
 }
 
 fn copy_session_queries() -> &'static Mutex<HashMap<String, CopySession>> {
@@ -390,6 +392,11 @@ async fn run_one_shot(
 /// A cursor is linear in the table size (one scan, no `OFFSET` re-read) and
 /// gives one stable row order — unlike the `LIMIT/OFFSET` paging the one-shot
 /// path uses (#214 item 4).
+pub(crate) fn cursor_declare_sql(cursor: &str, cursor_query: &str, is_greenplum: bool) -> String {
+    let scroll_mode = if is_greenplum { "NO SCROLL" } else { "SCROLL" };
+    format!("DECLARE {cursor} {scroll_mode} CURSOR FOR (\n{cursor_query}\n)")
+}
+
 async fn run_snapshot(
     conn_params: &ConnectionParams,
     query: &str,
@@ -399,18 +406,30 @@ async fn run_snapshot(
     session_id: String,
     id: &Value,
 ) -> Result<Value, String> {
+    let server_info = client::get_server_info(conn_params).await?;
     let mut slot = session::lock(&session_id).await;
-    let pinned = slot.take();
-    let pinned_was_none = pinned.is_none();
+    let pinned = slot.take_pinned();
+    let pinned_in_txn = pinned.as_ref().is_some_and(|p| p.in_transaction);
+    let pinned_has_session_state = pinned.as_ref().is_some_and(|p| p.has_session_state);
 
     let cancel_guard = crate::cancel::CancelGuard::reserve(id.as_u64());
 
-    // First page: open a fresh connection and BEGIN the snapshot. Subsequent
-    // pages: reuse the pinned connection (its transaction is already open).
+    // First page (or a connection pinned only for non-transaction state):
+    // BEGIN the snapshot. Subsequent pages reuse the open snapshot transaction.
     let pg_client = match pinned {
-        Some(client) => {
-            cancel_guard.attach(&client, conn_params.clone());
-            client
+        Some(p) if p.in_transaction => {
+            cancel_guard.attach(&p.client, conn_params.clone());
+            p.client
+        }
+        Some(p) => {
+            cancel_guard.attach(&p.client, conn_params.clone());
+            p.client.batch_execute(BEGIN_SNAPSHOT).await.map_err(|e| {
+                format!(
+                    "read_rows: BEGIN snapshot failed: {}",
+                    client::format_pg_error(&e)
+                )
+            })?;
+            p.client
         }
         None => {
             let client = read_client(conn_params).await?;
@@ -428,12 +447,12 @@ async fn run_snapshot(
     };
 
     // The cursor is declared once, on the first call for this session (when no
-    // connection was already pinned). Keying off `pinned.is_none()` — not the
-    // client-supplied `page` number — means a retried/duplicate `page=1` call
+    // snapshot transaction was already open). Keying off `!pinned_in_txn` — not
+    // the client-supplied `page` number — means a retried/duplicate `page=1` call
     // that finds an already-pinned connection reuses the existing cursor via
     // FETCH instead of re-DECLAREing (which would error "cursor already exists"
     // and tear down the live snapshot) (#214 review finding).
-    let needs_declare = pinned_was_none;
+    let needs_declare = !pinned_in_txn;
     // If the cursor is already declared (not the first call), the query must
     // match the one the cursor was declared for. A different query with the
     // same session_id (without a `release_session` in between) would silently
@@ -447,6 +466,7 @@ async fn run_snapshot(
             .is_some_and(|stored| stored.query != query);
         if mismatch {
             drop(cancel_guard);
+            clear_copy_session_query(&session_id);
             cleanup_on_error(&pg_client, true).await;
             return Err(format!(
                 "read_rows: query mismatch for session '{session_id}': \
@@ -475,16 +495,14 @@ async fn run_snapshot(
             let (columns, reads) = describe_columns(&pg_client, trimmed).await?;
             let cursor_query = text_projection(trimmed, &reads);
             let cursor_query = cursor_query.as_deref().unwrap_or(trimmed);
-            // `SCROLL` (not `NO SCROLL`): the byte-budget row loop may `MOVE
-            // BACKWARD` to rewind rows it fetched but didn't return (budget hit),
-            // which requires a scrollable cursor. Verified cheap: a SCROLL cursor
-            // on a 200K-row table with ORDER BY streams in ~40 ms (does not
-            // materialize), and MOVE BACKWARD 500 is 0.2 ms. The query sits in
-            // parentheses on its own lines so a trailing clause (e.g. `ORDER BY`)
-            // binds to the subquery and a comment can't swallow the `)`.
-            let declare = format!(
-                "DECLARE {} SCROLL CURSOR FOR (\n{cursor_query}\n)",
-                cursor_name(&session_id)
+            // PostgreSQL uses `SCROLL` so `MOVE BACKWARD` can rewind over-budget
+            // rows; Greenplum MPP does not support `SCROLL` / `MOVE BACKWARD`
+            // across segment motion nodes, so it uses `NO SCROLL` and buffers
+            // any over-budget rows in `pending_rows` instead.
+            let declare = cursor_declare_sql(
+                &cursor_name(&session_id),
+                cursor_query,
+                server_info.is_greenplum,
             );
             pg_client.query_typed(&declare, &[]).await.map_err(|e| {
                 format!(
@@ -505,6 +523,8 @@ async fn run_snapshot(
                     CopySession {
                         query: query.to_string(),
                         columns,
+                        is_greenplum: server_info.is_greenplum,
+                        pending_rows: VecDeque::new(),
                     },
                 );
             }
@@ -513,29 +533,54 @@ async fn run_snapshot(
                 // can't interrupt the ROLLBACK itself (the guard's registered
                 // action would fire pg_cancel_backend at this connection).
                 drop(cancel_guard);
+                clear_copy_session_query(&session_id);
                 cleanup_on_error(&pg_client, true).await;
                 return Err(e);
             }
         }
     }
 
-    let columns = copy_session_queries()
-        .lock()
-        .unwrap()
-        .get(&session_id)
-        .map(|s| s.columns.clone())
-        .unwrap_or_default();
+    let (columns, is_greenplum, mut pending_rows) = {
+        let mut map = copy_session_queries().lock().unwrap();
+        match map.get_mut(&session_id) {
+            Some(s) => (
+                s.columns.clone(),
+                s.is_greenplum,
+                std::mem::take(&mut s.pending_rows),
+            ),
+            None => (Vec::new(), server_info.is_greenplum, VecDeque::new()),
+        }
+    };
     let cursor = cursor_name(&session_id);
-    match fetch_cursor(&pg_client, &cursor, columns, page, page_size).await {
+    let fetch_res = if is_greenplum {
+        fetch_cursor_forward_only(
+            &pg_client,
+            &cursor,
+            columns,
+            &mut pending_rows,
+            page,
+            page_size,
+        )
+        .await
+    } else {
+        fetch_cursor(&pg_client, &cursor, columns, page, page_size).await
+    };
+    match fetch_res {
         Ok(result) => {
+            if is_greenplum {
+                if let Some(s) = copy_session_queries().lock().unwrap().get_mut(&session_id) {
+                    s.pending_rows = pending_rows;
+                }
+            }
             drop(cancel_guard);
-            slot.pin(pg_client);
+            slot.pin_session(pg_client, true, pinned_has_session_state);
             Ok(result)
         }
         Err(e) => {
             // Drop the cancel guard BEFORE cleanup so a re-sent cancel can't
             // interrupt the ROLLBACK (#214 review finding).
             drop(cancel_guard);
+            clear_copy_session_query(&session_id);
             cleanup_on_error(&pg_client, true).await;
             Err(e)
         }
@@ -674,6 +719,77 @@ async fn fetch_cursor(
         "page": page,
         // Report the requested limit, not the shortened count, so the host
         // (which loops on has_more only) does not treat a short page as the end.
+        "page_size": page_size,
+    }))
+}
+
+fn json_row_byte_size(row_json: &Value) -> usize {
+    serde_json::to_string(row_json).map(|s| s.len()).unwrap_or(0)
+}
+
+/// Forward-only cursor page fetch for Greenplum MPP, which does not support
+/// `SCROLL` cursors or `MOVE BACKWARD`. Excess rows fetched when hitting
+/// `MAX_RESPONSE_BYTES` are buffered in `pending_rows` for the next page.
+async fn fetch_cursor_forward_only(
+    pg_client: &PgClient,
+    cursor: &str,
+    columns: Vec<Value>,
+    pending_rows: &mut VecDeque<Value>,
+    page: u64,
+    page_size: u32,
+) -> Result<Value, String> {
+    let mut result_rows: Vec<Value> = Vec::new();
+    let mut accumulated_bytes: usize = 0;
+    let mut budget_hit = false;
+
+    while result_rows.len() < page_size as usize {
+        let Some(row_json) = pending_rows.pop_front() else {
+            break;
+        };
+        let row_bytes = json_row_byte_size(&row_json);
+        if !result_rows.is_empty() && accumulated_bytes + row_bytes > MAX_RESPONSE_BYTES {
+            pending_rows.push_front(row_json);
+            budget_hit = true;
+            break;
+        }
+        accumulated_bytes += row_bytes;
+        result_rows.push(row_json);
+    }
+
+    if !budget_hit && result_rows.len() < page_size as usize {
+        let remaining = page_size as usize - result_rows.len();
+        let fetch = format!("FETCH FORWARD {remaining} FROM {cursor}");
+        let rows = pg_client
+            .query_typed(&fetch, &[])
+            .await
+            .map_err(|e| format!("read_rows: FETCH failed: {}", client::format_pg_error(&e)))?;
+
+        for row in &rows {
+            let values: Vec<Value> = (0..row.columns().len())
+                .map(|i| extract_value_lossless(row, i))
+                .collect();
+            let row_json = Value::Array(values);
+            let row_bytes = json_row_byte_size(&row_json);
+            if budget_hit
+                || (!result_rows.is_empty() && accumulated_bytes + row_bytes > MAX_RESPONSE_BYTES)
+            {
+                budget_hit = true;
+                pending_rows.push_back(row_json);
+            } else {
+                accumulated_bytes += row_bytes;
+                result_rows.push(row_json);
+            }
+        }
+    }
+
+    let has_more =
+        !pending_rows.is_empty() || (!budget_hit && result_rows.len() >= page_size as usize);
+
+    Ok(json!({
+        "columns": columns,
+        "rows": result_rows,
+        "has_more": has_more,
+        "page": page,
         "page_size": page_size,
     }))
 }
@@ -830,9 +946,31 @@ fn type_of_value(v: &Value) -> &'static str {
 /// reports how many were skipped (#214 item 3). Mirrors the removed built-in
 /// driver's `fail`/`skip` table-copy conflict modes.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum OnConflict {
+pub(crate) enum OnConflict {
     Fail,
     Skip,
+}
+
+/// Version-gate `ON CONFLICT DO NOTHING` (PostgreSQL 9.5+ / Greenplum 7+).
+/// Greenplum 6 (PostgreSQL 9.4) does not support `ON CONFLICT DO NOTHING`
+/// and fails cleanly with an actionable error when `on_conflict = "skip"`.
+pub(crate) fn on_conflict_clause(
+    on_conflict: OnConflict,
+    server_version_num: i32,
+) -> Result<&'static str, String> {
+    match on_conflict {
+        OnConflict::Fail => Ok(""),
+        OnConflict::Skip => {
+            if server_version_num >= 90_500 {
+                Ok(" ON CONFLICT DO NOTHING")
+            } else {
+                Err(format!(
+                    "insert_records: on_conflict=\"skip\" (ON CONFLICT DO NOTHING) requires \
+                     PostgreSQL 9.5+ / Greenplum 7+ (connected server version: {server_version_num})"
+                ))
+            }
+        }
+    }
 }
 
 /// Outcome of an `insert_records` batch — the host's `rows_written` and
@@ -856,6 +994,15 @@ async fn exec_insert_batch(
             skipped: 0,
         });
     }
+
+    // Version-gate ON CONFLICT DO NOTHING (PG 9.5+ / GP 7+) before starting
+    // the batch transaction so GP 6 (PG 9.4) errors cleanly.
+    let conflict_sql = if on_conflict == OnConflict::Skip {
+        let server_info = client::get_server_info(conn_params).await?;
+        on_conflict_clause(on_conflict, server_info.server_version_num)?
+    } else {
+        ""
+    };
 
     // Derive the column list from the first row's keys. The rows must be
     // homogeneous — the host builds them from a `read_rows` result set.
@@ -911,9 +1058,16 @@ async fn exec_insert_batch(
         )
     })?;
 
-    let outcome =
-        build_and_execute_chunks(&pg_client, &qualified, &col_list, rows, &types, on_conflict)
-            .await;
+    let outcome = build_and_execute_chunks(
+        &pg_client,
+        &qualified,
+        &col_list,
+        rows,
+        &types,
+        on_conflict,
+        conflict_sql,
+    )
+    .await;
 
     match outcome {
         Ok((affected, skipped)) => {
@@ -959,6 +1113,7 @@ async fn build_and_execute_chunks(
     rows: &[Value],
     types: &ResolvedTypes,
     on_conflict: OnConflict,
+    on_conflict_clause: &str,
 ) -> Result<(u64, u64), String> {
     let n_cols = types.columns.len();
     if n_cols == 0 {
@@ -967,10 +1122,6 @@ async fn build_and_execute_chunks(
     let rows_per_chunk = (MAX_PLACEHOLDERS_PER_STMT / n_cols).max(1);
     let mut affected: u64 = 0;
     let mut skipped: u64 = 0;
-    let on_conflict_clause = match on_conflict {
-        OnConflict::Fail => "",
-        OnConflict::Skip => " ON CONFLICT DO NOTHING",
-    };
 
     for chunk in rows.chunks(rows_per_chunk) {
         // Reset the placeholder index per chunk: each chunk is a standalone

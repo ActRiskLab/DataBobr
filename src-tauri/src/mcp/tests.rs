@@ -535,3 +535,78 @@ async fn expand_ssh_params_for_mcp_honors_ssh_user_override() {
     let expanded_default = expand_ssh_params_for_mcp(&without_override).await.unwrap();
     assert_eq!(expanded_default.ssh_user.as_deref(), Some("profile-user"));
 }
+
+#[test]
+fn resolve_mcp_access_mode_enforces_precedence_and_full_access_gate() {
+    use crate::drivers::driver_trait::DriverCapabilities;
+
+    let writable_caps = DriverCapabilities::default();
+    let ro_caps = DriverCapabilities {
+        readonly: true,
+        ..Default::default()
+    };
+
+    // 1. allow_mcp_full_access: false downgrades FullAccess -> ApproveForMe (connection or global).
+    let cfg_no_full = AppConfig {
+        allow_mcp_full_access: false,
+        ..Default::default()
+    };
+    let full_params = ConnectionParams {
+        access_mode: Some(AccessMode::FullAccess),
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_mcp_access_mode(&cfg_no_full, &full_params, "c1", &writable_caps),
+        (AccessMode::ApproveForMe, true)
+    );
+
+    let cfg_global_full_blocked = AppConfig {
+        mcp_access_mode_default: Some(AccessMode::FullAccess),
+        allow_mcp_full_access: false,
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_mcp_access_mode(
+            &cfg_global_full_blocked,
+            &ConnectionParams::default(),
+            "c1",
+            &writable_caps
+        ),
+        (AccessMode::ApproveForMe, true)
+    );
+
+    // 2. allow_mcp_full_access: true allows FullAccess unless read_only or readonly cap is set.
+    let cfg_allow_full = AppConfig {
+        allow_mcp_full_access: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_mcp_access_mode(&cfg_allow_full, &full_params, "c1", &writable_caps),
+        (AccessMode::FullAccess, true)
+    );
+
+    let ro_full_params = ConnectionParams {
+        read_only: true,
+        access_mode: Some(AccessMode::FullAccess),
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_mcp_access_mode(&cfg_allow_full, &ro_full_params, "c1", &writable_caps),
+        (AccessMode::ReadOnly, true)
+    );
+    assert_eq!(
+        resolve_mcp_access_mode(&cfg_allow_full, &full_params, "c1", &ro_caps),
+        (AccessMode::ReadOnly, true)
+    );
+
+    // 3. SandboxWrite propagates cleanly.
+    let sb_params = ConnectionParams {
+        access_mode: Some(AccessMode::SandboxWrite),
+        allowed_write_schemas: vec!["sandbox_*".to_string()],
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_mcp_access_mode(&cfg_no_full, &sb_params, "c1", &writable_caps),
+        (AccessMode::SandboxWrite, true)
+    );
+}

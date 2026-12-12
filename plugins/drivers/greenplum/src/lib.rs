@@ -1,8 +1,8 @@
-//! PostgreSQL driver plugin for Tabularis.
+//! Greenplum 6/7 & PostgreSQL driver plugin for DataBobr/Tabularis.
 //!
 //! The crate is split into a thin library (this file plus the modules below)
-//! and two binaries: `postgresql-plugin` (the real stdio JSON-RPC server) and
-//! `test_plugin` (a local REPL that drives the same dispatch code). Keeping
+//! and two binaries: `databobr-greenplum-plugin` (the real stdio JSON-RPC server)
+//! and `test_plugin` (a local REPL that drives the same dispatch code). Keeping
 //! the logic in a library is what lets the REPL exercise the exact same code
 //! path.
 #![allow(dead_code)]

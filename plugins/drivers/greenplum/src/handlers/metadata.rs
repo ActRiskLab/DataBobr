@@ -136,14 +136,23 @@ async fn check_relkind(
         .and_then(|r| r.try_get::<_, String>("relkind").ok()))
 }
 
-/// Shared by `get_columns` and `get_table_ddl` — both need the same
-/// per-column metadata (name, type, nullability, PK membership, ...).
-async fn fetch_table_columns(
-    conn_params: &ConnectionParams,
-    table: &str,
-    schema: &str,
-) -> Result<Vec<Value>, String> {
-    let query = r#"
+/// Version-gate `a.attgenerated` (PG 12+) and `a.attidentity` (PG 10+) so
+/// column queries run cleanly on Greenplum 6 (PG 9.4) as well as Greenplum 7
+/// (PG 12) and newer PostgreSQL servers.
+pub(crate) fn is_generated_expr(server_version_num: i32) -> &'static str {
+    if server_version_num >= 120_000 {
+        "a.attgenerated <> '' OR a.attidentity = 'a'"
+    } else if server_version_num >= 100_000 {
+        "a.attidentity = 'a'"
+    } else {
+        "false"
+    }
+}
+
+pub(crate) fn fetch_table_columns_sql(server_version_num: i32) -> String {
+    let is_gen = is_generated_expr(server_version_num);
+    format!(
+        r#"
         SELECT
             c.column_name::text,
             CASE
@@ -164,7 +173,7 @@ async fn fetch_table_columns(
             c.numeric_scale,
             c.datetime_precision,
             d.description::text AS comment,
-            a.attgenerated <> '' OR a.attidentity = 'a' AS is_generated,
+            ({is_gen}) AS is_generated,
             format_type(a.atttypid, a.atttypmod) AS full_type,
             (SELECT string_agg('''' || replace(e.enumlabel, '''', '''''') || '''', ',' ORDER BY e.enumsortorder)
              FROM pg_enum e
@@ -197,23 +206,28 @@ async fn fetch_table_columns(
             AND d.objsubid = a.attnum
         WHERE c.table_schema = $1 AND c.table_name = $2
         ORDER BY c.ordinal_position
-    "#;
-
-    let rows = client::query_rows(conn_params, query, &[&schema, &table]).await?;
-    Ok(rows.iter().map(row_to_table_column).collect())
+    "#
+    )
 }
 
-/// Fetch columns for a materialized view from `pg_attribute` (since
-/// `information_schema.columns` excludes matviews). Produces the same
-/// `row_to_table_column`-shaped output as `fetch_table_columns` so
-/// `get_columns` returns a uniform response shape regardless of relkind
-/// (#220 item 6).
-async fn fetch_materialized_view_columns(
+/// Shared by `get_columns` and `get_table_ddl` — both need the same
+/// per-column metadata (name, type, nullability, PK membership, ...).
+async fn fetch_table_columns(
     conn_params: &ConnectionParams,
     table: &str,
     schema: &str,
 ) -> Result<Vec<Value>, String> {
-    let query = r#"
+    let server_info = client::get_server_info(conn_params).await?;
+    let query = fetch_table_columns_sql(server_info.server_version_num);
+
+    let rows = client::query_rows(conn_params, &query, &[&schema, &table]).await?;
+    Ok(rows.iter().map(row_to_table_column).collect())
+}
+
+pub(crate) fn fetch_materialized_view_columns_sql(server_version_num: i32) -> String {
+    let is_gen = is_generated_expr(server_version_num);
+    format!(
+        r#"
         SELECT
             a.attname::text AS column_name,
             format_type(a.atttypid, a.atttypmod) AS data_type,
@@ -238,7 +252,7 @@ async fn fetch_materialized_view_columns(
             NULL::integer AS numeric_scale,
             NULL::integer AS datetime_precision,
             d.description::text AS comment,
-            a.attgenerated <> '' OR a.attidentity = 'a' AS is_generated,
+            ({is_gen}) AS is_generated,
             format_type(a.atttypid, a.atttypmod) AS full_type,
             NULL::text AS enum_values,
             false AS is_pk
@@ -253,16 +267,104 @@ async fn fetch_materialized_view_columns(
         WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'm'
           AND a.attnum > 0 AND NOT a.attisdropped
         ORDER BY a.attnum
-    "#;
+    "#
+    )
+}
 
-    let rows = client::query_rows(conn_params, query, &[&schema, &table]).await?;
+/// Fetch columns for a materialized view from `pg_attribute` (since
+/// `information_schema.columns` excludes matviews). Produces the same
+/// `row_to_table_column`-shaped output as `fetch_table_columns` so
+/// `get_columns` returns a uniform response shape regardless of relkind
+/// (#220 item 6).
+async fn fetch_materialized_view_columns(
+    conn_params: &ConnectionParams,
+    table: &str,
+    schema: &str,
+) -> Result<Vec<Value>, String> {
+    let server_info = client::get_server_info(conn_params).await?;
+    let query = fetch_materialized_view_columns_sql(server_info.server_version_num);
+
+    let rows = client::query_rows(conn_params, &query, &[&schema, &table]).await?;
     Ok(rows.iter().map(row_to_table_column).collect())
 }
 
+/// Greenplum MPP table distribution policy parsed from
+/// `pg_catalog.gp_distribution_policy` (`distkey`, `policytype`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DistributionPolicy {
+    DistributedBy(Vec<String>),
+    Randomly,
+    Replicated,
+}
+
+impl DistributionPolicy {
+    pub(crate) fn to_sql_clause(&self) -> String {
+        match self {
+            Self::DistributedBy(cols) => {
+                let quoted: Vec<String> = cols
+                    .iter()
+                    .map(|c| crate::utils::identifiers::quote_identifier(c))
+                    .collect();
+                format!("DISTRIBUTED BY ({})", quoted.join(", "))
+            }
+            Self::Randomly => "DISTRIBUTED RANDOMLY".to_string(),
+            Self::Replicated => "DISTRIBUTED REPLICATED".to_string(),
+        }
+    }
+}
+
+pub(crate) fn parse_distribution_policy(
+    policytype: &str,
+    dist_columns: Vec<String>,
+) -> Option<DistributionPolicy> {
+    match policytype.trim() {
+        "r" => Some(DistributionPolicy::Replicated),
+        "p" if !dist_columns.is_empty() => Some(DistributionPolicy::DistributedBy(dist_columns)),
+        "p" => Some(DistributionPolicy::Randomly),
+        _ => None,
+    }
+}
+
+async fn fetch_distribution_policy(
+    conn_params: &ConnectionParams,
+    schema: &str,
+    table: &str,
+) -> Result<Option<DistributionPolicy>, String> {
+    let query = r#"
+        SELECT
+            p.policytype::text AS policytype,
+            COALESCE(
+                (
+                    SELECT array_agg(a.attname::text ORDER BY k.n)
+                    FROM unnest(string_to_array(NULLIF(btrim(p.distkey::text), ''), ' ')::int2[])
+                        WITH ORDINALITY AS k(attnum, n)
+                    JOIN pg_attribute a
+                        ON a.attrelid = c.oid
+                        AND a.attnum = k.attnum
+                        AND NOT a.attisdropped
+                ),
+                ARRAY[]::text[]
+            ) AS dist_columns
+        FROM pg_catalog.gp_distribution_policy p
+        JOIN pg_class c ON c.oid = p.localoid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = $1 AND c.relname = $2
+    "#;
+
+    let rows = client::query_rows(conn_params, query, &[&schema, &table]).await?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let policytype: String = row.try_get("policytype").unwrap_or_default();
+    let dist_columns: Vec<String> = row.try_get("dist_columns").unwrap_or_default();
+    Ok(parse_distribution_policy(&policytype, dist_columns))
+}
+
 /// DDL for an *existing* table, as used by the host's `dump_database` to
-/// write a schema-preserving dump. Mirrors the built-in driver's
-/// `get_table_ddl` byte-for-byte: name/type/`NOT NULL`/`PRIMARY KEY`
-/// reconstructed from column metadata — no defaults, indexes, or FKs.
+/// write a schema-preserving dump. On PostgreSQL mirrors the built-in driver's
+/// `get_table_ddl` byte-for-byte; on Greenplum appends the table's
+/// `DISTRIBUTED BY (...)` / `DISTRIBUTED RANDOMLY` / `DISTRIBUTED REPLICATED`
+/// clause from `pg_catalog.gp_distribution_policy`.
 pub async fn get_table_ddl(id: Value, params: &Value) -> Value {
     let conn_params = ConnectionParams::from_value(inner_params(params));
     let table = params.get("table").and_then(Value::as_str).unwrap_or("");
@@ -280,7 +382,22 @@ pub async fn get_table_ddl(id: Value, params: &Value) -> Value {
         Err(e) => return error_response(id, -32603, &e),
     };
 
-    match build_table_ddl(schema, table, &columns) {
+    let distribution = match client::get_server_info(&conn_params).await {
+        Ok(info) if info.is_greenplum => {
+            match fetch_distribution_policy(&conn_params, schema, table).await {
+                Ok(policy) => policy,
+                Err(e) => {
+                    log::warn!(
+                        "Greenplum: failed to query gp_distribution_policy for {schema}.{table}: {e}"
+                    );
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+
+    match build_table_ddl_with_distribution(schema, table, &columns, distribution.as_ref()) {
         Ok(ddl) => ok_response(id, json!(ddl)),
         Err(e) => error_response(id, -32603, &e),
     }
@@ -320,6 +437,15 @@ async fn ensure_base_table(
 /// without a live database. `columns` is the `row_to_table_column`-shaped
 /// JSON produced by `fetch_table_columns`.
 fn build_table_ddl(schema: &str, table: &str, columns: &[Value]) -> Result<String, String> {
+    build_table_ddl_with_distribution(schema, table, columns, None)
+}
+
+pub(crate) fn build_table_ddl_with_distribution(
+    schema: &str,
+    table: &str,
+    columns: &[Value],
+    distribution: Option<&DistributionPolicy>,
+) -> Result<String, String> {
     if columns.is_empty() {
         return Err(format!("Table {table} not found or empty"));
     }
@@ -348,10 +474,16 @@ fn build_table_ddl(schema: &str, table: &str, columns: &[Value]) -> Result<Strin
         defs.push(format!("PRIMARY KEY ({})", pks.join(", ")));
     }
 
+    let dist_suffix = match distribution {
+        Some(policy) => format!(" {}", policy.to_sql_clause()),
+        None => String::new(),
+    };
+
     Ok(format!(
-        "CREATE TABLE {} (\n  {}\n);",
+        "CREATE TABLE {} (\n  {}\n){};",
         crate::utils::identifiers::qualified(schema, table),
-        defs.join(",\n  ")
+        defs.join(",\n  "),
+        dist_suffix
     ))
 }
 
@@ -372,9 +504,15 @@ fn row_to_table_column(r: &tokio_postgres::Row) -> Value {
     let column_default: Option<String> = r.try_get("column_default").ok().flatten();
     let is_identity: String = r.try_get("is_identity").unwrap_or_default();
     let char_max_len: Option<i64> = r
-        .try_get::<_, Option<i64>>("character_maximum_length")
+        .try_get::<_, Option<i32>>("character_maximum_length")
         .ok()
-        .flatten();
+        .flatten()
+        .map(i64::from)
+        .or_else(|| {
+            r.try_get::<_, Option<i64>>("character_maximum_length")
+                .ok()
+                .flatten()
+        });
     let numeric_precision: Option<i32> = r
         .try_get::<_, Option<i32>>("numeric_precision")
         .ok()
@@ -500,17 +638,33 @@ fn column_default_value(column_default: Option<&str>, is_auto_increment: bool) -
     }
 }
 
-pub async fn get_foreign_keys(id: Value, params: &Value) -> Value {
-    let conn_params = ConnectionParams::from_value(inner_params(params));
-    let table = params.get("table").and_then(Value::as_str).unwrap_or("");
-    let schema = params
-        .get("schema")
-        .and_then(Value::as_str)
-        .unwrap_or("public");
-
-    let query = r#"
+/// Build the `pg_constraint` FK query, version-gating `con.conparentid = 0`
+/// (introduced in PG 11 / GP 7) and sharing the single-table / schema-batch SQL.
+pub(crate) fn foreign_keys_sql(server_version_num: i32, single_table: bool) -> String {
+    let table_select = if single_table {
+        ""
+    } else {
+        "            src_cl.relname::text AS table_name,\n"
+    };
+    let parent_filter = if server_version_num >= 110_000 {
+        "\n          AND con.conparentid = 0"
+    } else {
+        ""
+    };
+    let table_filter = if single_table {
+        "\n          AND src_cl.relname = $2"
+    } else {
+        ""
+    };
+    let order_by = if single_table {
+        "con.conname, cols.key_seq"
+    } else {
+        "src_cl.relname, con.conname, cols.key_seq"
+    };
+    format!(
+        r#"
         SELECT
-            con.conname::text AS constraint_name,
+{table_select}            con.conname::text AS constraint_name,
             src_att.attname::text AS column_name,
             ref_nsp.nspname::text AS foreign_schema_name,
             ref_cl.relname::text AS foreign_table_name,
@@ -544,14 +698,28 @@ pub async fn get_foreign_keys(id: Value, params: &Value) -> Value {
             ON ref_att.attrelid = ref_cl.oid
             AND ref_att.attnum = cols.ref_attnum
             AND NOT ref_att.attisdropped
-        WHERE con.contype = 'f'
-          AND con.conparentid = 0
-          AND src_nsp.nspname = $1
-          AND src_cl.relname = $2
-        ORDER BY con.conname, cols.key_seq
-    "#;
+        WHERE con.contype = 'f'{parent_filter}
+          AND src_nsp.nspname = $1{table_filter}
+        ORDER BY {order_by}
+    "#
+    )
+}
 
-    match client::query_rows(&conn_params, query, &[&schema, &table]).await {
+pub async fn get_foreign_keys(id: Value, params: &Value) -> Value {
+    let conn_params = ConnectionParams::from_value(inner_params(params));
+    let table = params.get("table").and_then(Value::as_str).unwrap_or("");
+    let schema = params
+        .get("schema")
+        .and_then(Value::as_str)
+        .unwrap_or("public");
+
+    let server_info = match client::get_server_info(&conn_params).await {
+        Ok(info) => info,
+        Err(e) => return error_response(id, -32603, &e),
+    };
+    let query = foreign_keys_sql(server_info.server_version_num, true);
+
+    match client::query_rows(&conn_params, &query, &[&schema, &table]).await {
         Ok(rows) => {
             let fks: Vec<Value> = rows.iter().map(row_to_foreign_key).collect();
             ok_response(id, json!(fks))
@@ -639,7 +807,7 @@ pub async fn get_indexes(id: Value, params: &Value) -> Value {
                 AND a.attnum = k.attnum
                 AND k.attnum <> 0
         WHERE
-            t.relkind IN ('r', 'm')
+            t.relkind IN ('r', 'm', 'p')
             AND n.nspname = $1
             AND t.relname = $2
         ORDER BY
@@ -733,18 +901,20 @@ pub async fn get_view_definition(id: Value, params: &Value) -> Value {
     }
 }
 
-pub async fn get_view_columns(id: Value, params: &Value) -> Value {
-    let conn_params = ConnectionParams::from_value(inner_params(params));
-    let view_name = params
+/// Extract view name from either `"view_name"` or `"view"` params.
+pub(crate) fn extract_view_name(params: &Value) -> &str {
+    params
         .get("view_name")
         .and_then(Value::as_str)
-        .unwrap_or("");
-    let schema = params
-        .get("schema")
-        .and_then(Value::as_str)
-        .unwrap_or("public");
+        .filter(|s| !s.is_empty())
+        .or_else(|| params.get("view").and_then(Value::as_str))
+        .unwrap_or("")
+}
 
-    let query = r#"
+pub(crate) fn fetch_view_columns_sql(server_version_num: i32) -> String {
+    let is_gen = is_generated_expr(server_version_num);
+    format!(
+        r#"
         SELECT
             c.column_name::text,
             CASE
@@ -769,7 +939,7 @@ pub async fn get_view_columns(id: Value, params: &Value) -> Value {
              JOIN pg_type t ON t.oid = e.enumtypid
              JOIN pg_namespace tn ON tn.oid = t.typnamespace
              WHERE t.typname = c.udt_name AND tn.nspname = c.udt_schema) AS enum_values,
-            COALESCE(a.attgenerated <> '' OR a.attidentity = 'a', false) AS is_generated,
+            COALESCE({is_gen}, false) AS is_generated,
             CASE WHEN a.atttypid IS NOT NULL THEN format_type(a.atttypid, a.atttypmod) END AS full_type,
             EXISTS (
                 SELECT 1
@@ -794,13 +964,33 @@ pub async fn get_view_columns(id: Value, params: &Value) -> Value {
         -- the column from the result — `type`/`oid` come back NULL instead
         -- (#214 review finding). The table/batch paths already had this join
         -- pre-PR; the view path is new in #216.
-        LEFT JOIN pg_attribute a ON a.attrelid = pc.oid AND a.attname = c.column_name
+        LEFT JOIN pg_attribute a
+            ON a.attrelid = pc.oid
+            AND a.attname = c.column_name
+            AND a.attnum > 0
+            AND NOT a.attisdropped
         LEFT JOIN pg_type t ON t.oid = a.atttypid
         WHERE c.table_schema = $1 AND c.table_name = $2
         ORDER BY c.ordinal_position
-    "#;
+    "#
+    )
+}
 
-    match client::query_rows(&conn_params, query, &[&schema, &view_name]).await {
+pub async fn get_view_columns(id: Value, params: &Value) -> Value {
+    let conn_params = ConnectionParams::from_value(inner_params(params));
+    let view_name = extract_view_name(params);
+    let schema = params
+        .get("schema")
+        .and_then(Value::as_str)
+        .unwrap_or("public");
+
+    let server_info = match client::get_server_info(&conn_params).await {
+        Ok(info) => info,
+        Err(e) => return error_response(id, -32603, &e),
+    };
+    let query = fetch_view_columns_sql(server_info.server_version_num);
+
+    match client::query_rows(&conn_params, &query, &[&schema, &view_name]).await {
         Ok(rows) => {
             let columns: Vec<Value> = rows.iter().map(row_to_table_column).collect();
             ok_response(id, json!(columns))
@@ -1004,17 +1194,8 @@ pub async fn get_routines(id: Value, params: &Value) -> Value {
         .and_then(Value::as_str)
         .unwrap_or("public");
 
-    let server_version_num: i32 = match client::query_rows(
-        &conn_params,
-        "SELECT current_setting('server_version_num')::int4 AS v",
-        &[],
-    )
-    .await
-    {
-        Ok(rows) => rows
-            .first()
-            .and_then(|r| r.try_get::<_, i32>("v").ok())
-            .unwrap_or(0),
+    let server_version_num: i32 = match client::get_server_info(&conn_params).await {
+        Ok(info) => info.server_version_num,
         Err(e) => return error_response(id, -32603, &e),
     };
 
@@ -1373,13 +1554,10 @@ pub async fn get_schema_snapshot(id: Value, params: &Value) -> Value {
     )
 }
 
-/// Shared by `get_all_columns_batch` and `get_schema_snapshot` — the
-/// batch column query without the RPC response envelope.
-async fn fetch_all_columns(
-    conn_params: &ConnectionParams,
-    schema: &str,
-) -> Result<serde_json::Map<String, Value>, String> {
-    let query = r#"
+pub(crate) fn fetch_all_columns_sql(server_version_num: i32) -> String {
+    let is_gen = is_generated_expr(server_version_num);
+    format!(
+        r#"
         SELECT
             c.table_name::text,
             c.column_name::text,
@@ -1401,7 +1579,7 @@ async fn fetch_all_columns(
             c.numeric_scale,
             c.datetime_precision,
             d.description::text AS comment,
-            a.attgenerated <> '' OR a.attidentity = 'a' AS is_generated,
+            ({is_gen}) AS is_generated,
             format_type(a.atttypid, a.atttypmod) AS full_type,
             (SELECT string_agg('''' || replace(e.enumlabel, '''', '''''') || '''', ',' ORDER BY e.enumsortorder)
              FROM pg_enum e
@@ -1434,9 +1612,20 @@ async fn fetch_all_columns(
             AND d.objsubid = a.attnum
         WHERE c.table_schema = $1
         ORDER BY c.table_name, c.ordinal_position
-    "#;
+    "#
+    )
+}
 
-    let rows = client::query_rows(conn_params, query, &[&schema]).await?;
+/// Shared by `get_all_columns_batch` and `get_schema_snapshot` — the
+/// batch column query without the RPC response envelope.
+async fn fetch_all_columns(
+    conn_params: &ConnectionParams,
+    schema: &str,
+) -> Result<serde_json::Map<String, Value>, String> {
+    let server_info = client::get_server_info(conn_params).await?;
+    let query = fetch_all_columns_sql(server_info.server_version_num);
+
+    let rows = client::query_rows(conn_params, &query, &[&schema]).await?;
     Ok(group_rows_by_table(rows, row_to_table_column))
 }
 
@@ -1446,50 +1635,10 @@ async fn fetch_all_foreign_keys(
     conn_params: &ConnectionParams,
     schema: &str,
 ) -> Result<serde_json::Map<String, Value>, String> {
-    let query = r#"
-        SELECT
-            src_cl.relname::text AS table_name,
-            con.conname::text AS constraint_name,
-            src_att.attname::text AS column_name,
-            ref_nsp.nspname::text AS foreign_schema_name,
-            ref_cl.relname::text AS foreign_table_name,
-            ref_att.attname::text AS foreign_column_name,
-            CASE con.confupdtype
-                WHEN 'a' THEN 'NO ACTION'
-                WHEN 'r' THEN 'RESTRICT'
-                WHEN 'c' THEN 'CASCADE'
-                WHEN 'n' THEN 'SET NULL'
-                WHEN 'd' THEN 'SET DEFAULT'
-            END::text AS update_rule,
-            CASE con.confdeltype
-                WHEN 'a' THEN 'NO ACTION'
-                WHEN 'r' THEN 'RESTRICT'
-                WHEN 'c' THEN 'CASCADE'
-                WHEN 'n' THEN 'SET NULL'
-                WHEN 'd' THEN 'SET DEFAULT'
-            END::text AS delete_rule,
-            cols.key_seq
-        FROM pg_constraint con
-        JOIN pg_class src_cl ON src_cl.oid = con.conrelid
-        JOIN pg_namespace src_nsp ON src_nsp.oid = src_cl.relnamespace
-        JOIN pg_class ref_cl ON ref_cl.oid = con.confrelid
-        JOIN pg_namespace ref_nsp ON ref_nsp.oid = ref_cl.relnamespace
-        JOIN unnest(con.conkey, con.confkey) WITH ORDINALITY AS cols(src_attnum, ref_attnum, key_seq) ON true
-        JOIN pg_attribute src_att
-            ON src_att.attrelid = src_cl.oid
-            AND src_att.attnum = cols.src_attnum
-            AND NOT src_att.attisdropped
-        JOIN pg_attribute ref_att
-            ON ref_att.attrelid = ref_cl.oid
-            AND ref_att.attnum = cols.ref_attnum
-            AND NOT ref_att.attisdropped
-        WHERE con.contype = 'f'
-          AND con.conparentid = 0
-          AND src_nsp.nspname = $1
-        ORDER BY src_cl.relname, con.conname, cols.key_seq
-    "#;
+    let server_info = client::get_server_info(conn_params).await?;
+    let query = foreign_keys_sql(server_info.server_version_num, false);
 
-    let rows = client::query_rows(conn_params, query, &[&schema]).await?;
+    let rows = client::query_rows(conn_params, &query, &[&schema]).await?;
     Ok(group_rows_by_table(rows, row_to_foreign_key))
 }
 

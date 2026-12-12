@@ -51,6 +51,79 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 use crate::models::ConnectionParams;
 
 static POOLS: LazyLock<Mutex<HashMap<String, Pool>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static SERVER_INFO_CACHE: LazyLock<Mutex<HashMap<String, ServerInfo>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Server version and engine identity detected for a connected target.
+/// Greenplum 6 reports `server_version_num` ~90426 (PG 9.4) and Greenplum 7
+/// reports ~120012 (PG 12), with `is_greenplum = true`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerInfo {
+    pub server_version_num: i32,
+    pub is_greenplum: bool,
+}
+
+const SERVER_INFO_SQL: &str = "SELECT \
+    current_setting('server_version_num')::int4 AS server_version_num, \
+    version()::text AS server_version, \
+    EXISTS ( \
+        SELECT 1 \
+        FROM pg_catalog.pg_class c \
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+        WHERE n.nspname = 'pg_catalog' \
+          AND c.relname = 'gp_distribution_policy' \
+    ) AS has_gp_distribution_policy";
+
+/// Classify server version and whether the target is Greenplum from
+/// `server_version_num`, `version()`, and presence of `gp_distribution_policy`.
+pub fn parse_server_info(
+    server_version_num: i32,
+    version_str: &str,
+    has_gp_distribution_policy: bool,
+) -> ServerInfo {
+    let is_greenplum =
+        has_gp_distribution_policy || version_str.to_ascii_lowercase().contains("greenplum");
+    ServerInfo {
+        server_version_num,
+        is_greenplum,
+    }
+}
+
+/// Detect PG server version and Greenplum identity on an existing client.
+pub(crate) async fn detect_server_info_on_client(
+    client: &tokio_postgres::Client,
+) -> Result<ServerInfo, String> {
+    let row = client
+        .query_typed_one(SERVER_INFO_SQL, &[])
+        .await
+        .map_err(|e| format_pg_error(&e))?;
+    let server_version_num: i32 = row.try_get("server_version_num").unwrap_or(0);
+    let version_str: String = row.try_get("server_version").unwrap_or_default();
+    let has_gp_distribution_policy: bool =
+        row.try_get("has_gp_distribution_policy").unwrap_or(false);
+    Ok(parse_server_info(
+        server_version_num,
+        &version_str,
+        has_gp_distribution_policy,
+    ))
+}
+
+/// Return cached [`ServerInfo`] for `params`, querying the server on first use.
+pub(crate) async fn get_server_info(params: &ConnectionParams) -> Result<ServerInfo, String> {
+    let key = connection_key(params);
+    if let Ok(cache) = SERVER_INFO_CACHE.lock() {
+        if let Some(info) = cache.get(&key).copied() {
+            return Ok(info);
+        }
+    }
+
+    let client = get_pool_client(params).await?;
+    let info = detect_server_info_on_client(&client).await?;
+    if let Ok(mut cache) = SERVER_INFO_CACHE.lock() {
+        cache.insert(key, info);
+    }
+    Ok(info)
+}
 
 /// Format a `tokio_postgres::Error` the way the built-in driver does: for a
 /// server-side `DbError` (syntax errors, constraint violations, etc.) surface
@@ -668,6 +741,9 @@ pub(crate) async fn get_pool_client(
             if let Ok(mut pools) = POOLS.lock() {
                 pools.remove(&key);
             }
+            if let Ok(mut cache) = SERVER_INFO_CACHE.lock() {
+                cache.remove(&key);
+            }
             Err(format!("Connection failed: {}", format_pool_error(&e)))
         }
     }
@@ -709,11 +785,23 @@ pub(crate) async fn oneshot_pool_client(
 /// periodically so long-idle sessions don't linger for the plugin's
 /// lifetime — matches the sqlserver/dynamodb sibling plugins' pattern.
 pub fn cleanup_idle_pools() {
+    let mut removed_keys = Vec::new();
     if let Ok(mut pools) = POOLS.lock() {
-        pools.retain(|_, pool| {
+        pools.retain(|key, pool| {
             let status = pool.status();
-            status.size > status.available
+            let keep = status.size > status.available;
+            if !keep {
+                removed_keys.push(key.clone());
+            }
+            keep
         });
+    }
+    if !removed_keys.is_empty() {
+        if let Ok(mut cache) = SERVER_INFO_CACHE.lock() {
+            for key in removed_keys {
+                cache.remove(&key);
+            }
+        }
     }
 }
 
@@ -1602,6 +1690,9 @@ pub(crate) fn close_database_pool(params: &ConnectionParams) -> Result<(), Strin
     let mut pools = POOLS.lock().map_err(|e| e.to_string())?;
     if let Some(pool) = pools.remove(&key) {
         pool.close();
+    }
+    if let Ok(mut cache) = SERVER_INFO_CACHE.lock() {
+        cache.remove(&key);
     }
     Ok(())
 }

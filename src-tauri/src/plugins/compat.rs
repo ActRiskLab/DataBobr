@@ -30,6 +30,20 @@ pub const LEGACY_REGISTRY_URL: &str =
 /// `PluginRegistry` struct still deserializes the old schema unchanged
 /// (new fields are `#[serde(default)]`).
 pub async fn fetch_legacy_registry(url: &str) -> Result<PluginRegistry, String> {
+    fetch_legacy_registry_with_offline(url, registry::is_offline_mode()).await
+}
+
+async fn fetch_legacy_registry_with_offline(
+    url: &str,
+    offline: bool,
+) -> Result<PluginRegistry, String> {
+    if offline {
+        log::debug!("Offline mode active; skipping legacy registry fetch from {url}");
+        return Ok(PluginRegistry {
+            schema_version: 1,
+            plugins: Vec::new(),
+        });
+    }
     let client = crate::proxy::app_http_client()
         .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
     let response = client
@@ -69,13 +83,38 @@ pub async fn resolve_registry(
     legacy_url: &str,
     installed_ids: &[String],
 ) -> Result<PluginRegistry, String> {
-    // Explicit static registry — the configured file is the sole source.
-    if base_url.ends_with(".json") {
-        return fetch_legacy_registry(base_url).await;
+    resolve_registry_with_offline(
+        base_url,
+        legacy_url,
+        installed_ids,
+        registry::is_offline_mode(),
+    )
+    .await
+}
+
+async fn resolve_registry_with_offline(
+    base_url: &str,
+    legacy_url: &str,
+    installed_ids: &[String],
+    offline: bool,
+) -> Result<PluginRegistry, String> {
+    if offline {
+        log::debug!(
+            "Offline mode active; skipping remote registry resolution ({base_url}, {legacy_url})"
+        );
+        return Ok(PluginRegistry {
+            schema_version: 1,
+            plugins: Vec::new(),
+        });
     }
 
-    let api = registry::fetch_tabularium_registry(base_url).await;
-    let legacy = fetch_legacy_registry(legacy_url).await;
+    // Explicit static registry — the configured file is the sole source.
+    if base_url.ends_with(".json") {
+        return fetch_legacy_registry_with_offline(base_url, false).await;
+    }
+
+    let api = registry::fetch_tabularium_registry_with_offline(base_url, false).await;
+    let legacy = fetch_legacy_registry_with_offline(legacy_url, false).await;
 
     let mut resolved = match (api, legacy) {
         (Ok(api), Ok(legacy)) => merge_registries(stamp_api_source(api, base_url), legacy),
@@ -254,7 +293,24 @@ pub async fn fetch_static_asset(
     version: Option<&str>,
     platform: &str,
 ) -> Result<StaticAsset, String> {
-    let registry = fetch_legacy_registry(url).await?;
+    fetch_static_asset_with_offline(url, slug, version, platform, registry::is_offline_mode()).await
+}
+
+async fn fetch_static_asset_with_offline(
+    url: &str,
+    slug: &str,
+    version: Option<&str>,
+    platform: &str,
+    offline: bool,
+) -> Result<StaticAsset, String> {
+    if offline {
+        return Err(format!(
+            "Offline mode is active; cannot fetch plugin '{slug}' from {url} \
+             (set {}=false to enable network access)",
+            registry::OFFLINE_MODE_ENV
+        ));
+    }
+    let registry = fetch_legacy_registry_with_offline(url, false).await?;
     pick_static_asset(&registry, slug, version, platform)
 }
 
@@ -518,13 +574,48 @@ mod tests {
     async fn json_suffix_url_takes_legacy_path() {
         // A bogus .json URL must fail via the legacy fetcher (network error),
         // proving it never went through the Tabularium SDK path.
-        let err = resolve_registry("http://127.0.0.1:0/registry.json", LEGACY_REGISTRY_URL, &[])
-            .await
-            .unwrap_err();
+        let err = resolve_registry_with_offline(
+            "http://127.0.0.1:0/registry.json",
+            LEGACY_REGISTRY_URL,
+            &[],
+            false,
+        )
+        .await
+        .unwrap_err();
         assert!(
             err.contains("legacy plugin registry"),
             "expected legacy-path error, got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn offline_mode_short_circuits_remote_registry_fetches() {
+        let resolved = resolve_registry_with_offline(
+            "https://registry.tabularis.dev",
+            LEGACY_REGISTRY_URL,
+            &["postgresql".to_string()],
+            true,
+        )
+        .await
+        .expect("offline resolve_registry returns empty cleanly");
+        assert!(resolved.plugins.is_empty());
+
+        let legacy = fetch_legacy_registry_with_offline("http://127.0.0.1:0/registry.json", true)
+            .await
+            .expect("offline fetch_legacy_registry returns empty cleanly");
+        assert!(legacy.plugins.is_empty());
+
+        let err = fetch_static_asset_with_offline(
+            "http://127.0.0.1:0/registry.json",
+            "postgresql",
+            None,
+            "linux-x64",
+            true,
+        )
+        .await
+        .err()
+        .expect("offline fetch_static_asset must fail closed");
+        assert!(err.contains("Offline mode"));
     }
 
     #[test]

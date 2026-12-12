@@ -46,6 +46,7 @@ async fn exec_read_only(req: &ReadOnlyRequest, id: &Value) -> Result<Value, Stri
             req.schema.as_deref(),
             id,
             /* read_only = */ true,
+            req.timeout_secs,
         )
         .await;
     }
@@ -120,6 +121,14 @@ pub(crate) const CANCELLED_MESSAGE: &str = "ERROR: canceling statement due to us
 async fn run_protected(pg_client: &PgClient, req: &ReadOnlyRequest) -> Result<Value, String> {
     if let Some(schema) = req.schema.as_deref() {
         apply_search_path_local(pg_client, schema).await?;
+    }
+    if let Some(timeout_sql) = crate::models::statement_timeout_sql(req.timeout_secs) {
+        pg_client.batch_execute(&timeout_sql).await.map_err(|e| {
+            format!(
+                "Failed to set statement_timeout: {}",
+                client::format_pg_error(&e)
+            )
+        })?;
     }
     let outcome = exec_query_on_client(
         pg_client,
@@ -358,6 +367,7 @@ pub(crate) struct ReadOnlyRequest {
     pub limit: Option<u32>,
     pub page: u32,
     pub schema: Option<String>,
+    pub timeout_secs: Option<u64>,
 }
 
 pub(crate) fn parse_request(request: &Value) -> Result<ReadOnlyRequest, String> {
@@ -373,8 +383,10 @@ pub(crate) fn parse_request(request: &Value) -> Result<ReadOnlyRequest, String> 
         .and_then(Value::as_str)
         .filter(|schema| !schema.trim().is_empty())
         .map(str::to_string);
+    let params = ConnectionParams::from_value(inner_params(request));
+    let timeout_secs = crate::models::effective_query_timeout_secs(request, &params);
     Ok(ReadOnlyRequest {
-        params: ConnectionParams::from_value(inner_params(request)),
+        params,
         query: query.to_string(),
         limit: request
             .get("limit")
@@ -385,6 +397,7 @@ pub(crate) fn parse_request(request: &Value) -> Result<ReadOnlyRequest, String> 
             .and_then(Value::as_u64)
             .map_or(1, |page| page.clamp(1, u64::from(u32::MAX)) as u32),
         schema,
+        timeout_secs,
     })
 }
 

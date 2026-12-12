@@ -1,13 +1,17 @@
 [package]
-name = "postgresql-plugin"
+name = "databobr-greenplum-plugin"
 version = "1.0.0-rc.17"
 edition = "2021"
-description = "PostgreSQL plugin driver for Tabularis"
+description = "Greenplum 6/7 & PostgreSQL plugin driver for DataBobr"
 license = "Apache-2.0"
 publish = false
 
+[lib]
+name = "postgresql_plugin"
+path = "src/lib.rs"
+
 [[bin]]
-name = "postgresql-plugin"
+name = "databobr-greenplum-plugin"
 path = "src/main.rs"
 
 [[bin]]

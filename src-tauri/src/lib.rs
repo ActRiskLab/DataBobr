@@ -169,6 +169,80 @@ pub(crate) fn is_debug_mode() -> bool {
     runtime::bootstrap::is_debug_mode()
 }
 
+const CPU_ONLY_WEBVIEW2_ARGS: &str = "--disable-gpu --disable-gpu-compositing";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct WebView2EnvPlan {
+    additional_browser_arguments: Option<&'static str>,
+    user_data_folder: Option<std::path::PathBuf>,
+}
+
+/// Decides WebView2 CPU-only / RDP environment overrides from session state and
+/// existing environment variables. Pure on its inputs for cross-platform tests.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn resolve_webview2_env_plan(
+    is_rdp_session: bool,
+    cpu_only_env: Option<&str>,
+    existing_browser_args: Option<&str>,
+    existing_user_data_folder: Option<&str>,
+    temp_dir: &std::path::Path,
+) -> WebView2EnvPlan {
+    let cpu_only = match cpu_only_env.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => is_rdp_session,
+    };
+
+    if !cpu_only {
+        return WebView2EnvPlan {
+            additional_browser_arguments: None,
+            user_data_folder: None,
+        };
+    }
+
+    let needs_args = existing_browser_args.map_or(true, |v| v.trim().is_empty());
+    let needs_user_data_folder = existing_user_data_folder.map_or(true, |v| v.trim().is_empty());
+
+    WebView2EnvPlan {
+        additional_browser_arguments: needs_args.then_some(CPU_ONLY_WEBVIEW2_ARGS),
+        user_data_folder: needs_user_data_folder.then(|| temp_dir.join("databobr-wv2")),
+    }
+}
+
+#[cfg(windows)]
+fn configure_windows_rdp_webview2() {
+    // SAFETY: `GetSystemMetrics` takes an integer metric index and has no
+    // memory safety preconditions.
+    let is_rdp_session = unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+            windows_sys::Win32::UI::WindowsAndMessaging::SM_REMOTESESSION,
+        ) != 0
+    };
+    let cpu_only_env = std::env::var_os("DATABOBR_CPU_ONLY")
+        .map(|v| v.to_string_lossy().into_owned());
+    let existing_args = std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
+        .map(|v| v.to_string_lossy().into_owned());
+    let existing_udf = std::env::var_os("WEBVIEW2_USER_DATA_FOLDER")
+        .map(|v| v.to_string_lossy().into_owned());
+    let temp_dir = std::env::temp_dir();
+
+    let plan = resolve_webview2_env_plan(
+        is_rdp_session,
+        cpu_only_env.as_deref(),
+        existing_args.as_deref(),
+        existing_udf.as_deref(),
+        &temp_dir,
+    );
+
+    if let Some(args) = plan.additional_browser_arguments {
+        std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", args);
+    }
+    if let Some(folder) = plan.user_data_folder {
+        std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", folder);
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // When ssh re-executes this binary as its SSH_ASKPASS helper (see the
@@ -176,6 +250,12 @@ pub fn run() {
     askpass::maybe_run_askpass_client();
 
     runtime::bootstrap::install_process_prerequisites();
+
+    // On Windows RDP sessions (or when DATABOBR_CPU_ONLY=1), configure WebView2
+    // for CPU-only rendering and store its profile in the local temp dir before
+    // Tauri or worker threads spawn.
+    #[cfg(windows)]
+    configure_windows_rdp_webview2();
 
     // On Linux + Wayland, disable the DMA-BUF renderer in WebKitGTK to prevent
     // "Protocol error dispatching to Wayland display" crashes.
@@ -281,5 +361,76 @@ pub fn run() {
         drop(log_buffer);
         eprintln!("This build has no desktop app. Run `tabularis web` or `tabularis --mcp`.");
         std::process::exit(2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_webview2_env_plan, WebView2EnvPlan, CPU_ONLY_WEBVIEW2_ARGS};
+    use std::path::Path;
+
+    #[test]
+    fn webview2_env_plan_is_noop_for_local_console_without_override() {
+        let plan = resolve_webview2_env_plan(false, None, None, None, Path::new("/tmp"));
+        assert_eq!(
+            plan,
+            WebView2EnvPlan {
+                additional_browser_arguments: None,
+                user_data_folder: None,
+            }
+        );
+    }
+
+    #[test]
+    fn webview2_env_plan_configures_cpu_only_and_temp_profile_on_rdp() {
+        let plan = resolve_webview2_env_plan(true, None, None, Some("   "), Path::new("/tmp"));
+        assert_eq!(
+            plan,
+            WebView2EnvPlan {
+                additional_browser_arguments: Some(CPU_ONLY_WEBVIEW2_ARGS),
+                user_data_folder: Some(Path::new("/tmp").join("databobr-wv2")),
+            }
+        );
+    }
+
+    #[test]
+    fn webview2_env_plan_honors_cpu_only_force_on_and_force_off() {
+        let forced_on =
+            resolve_webview2_env_plan(false, Some("1"), Some(""), None, Path::new("/tmp"));
+        assert_eq!(
+            forced_on.additional_browser_arguments,
+            Some(CPU_ONLY_WEBVIEW2_ARGS)
+        );
+        assert_eq!(
+            forced_on.user_data_folder,
+            Some(Path::new("/tmp").join("databobr-wv2"))
+        );
+
+        let forced_off = resolve_webview2_env_plan(true, Some("0"), None, None, Path::new("/tmp"));
+        assert_eq!(
+            forced_off,
+            WebView2EnvPlan {
+                additional_browser_arguments: None,
+                user_data_folder: None,
+            }
+        );
+    }
+
+    #[test]
+    fn webview2_env_plan_preserves_existing_non_empty_env_vars() {
+        let plan = resolve_webview2_env_plan(
+            true,
+            None,
+            Some("--custom-flag"),
+            Some("C:\\custom-wv2"),
+            Path::new("/tmp"),
+        );
+        assert_eq!(
+            plan,
+            WebView2EnvPlan {
+                additional_browser_arguments: None,
+                user_data_folder: None,
+            }
+        );
     }
 }

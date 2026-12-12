@@ -75,6 +75,64 @@ pub fn get_plugins_dir() -> PathBuf {
     get_default_app_data_dir().join("plugins")
 }
 
+/// Directory holding optional bundled read-only plugins and integrity manifests
+/// alongside the running executable (`<exe_dir>/plugins`).
+pub fn get_exe_plugins_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("plugins")))
+}
+
+/// Resolve all plugin discovery roots in precedence order:
+/// 1. `<exe_dir>/plugins/drivers/` (bundled alongside executable, AppLocker-safe read-only location)
+/// 2. `<DATABOBR_DATA_DIR>/plugins/` (when custom data dir env var is set to an absolute path)
+/// 3. `default_plugins_dir` (`get_default_app_data_dir().join("plugins")`)
+///
+/// Duplicate paths are removed while preserving precedence order.
+pub(crate) fn resolve_plugin_search_roots(
+    exe_dir: Option<&Path>,
+    data_dir_env: Option<&str>,
+    default_plugins_dir: PathBuf,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !roots.contains(&path) {
+            roots.push(path);
+        }
+    };
+
+    if let Some(dir) = exe_dir {
+        push_unique(dir.join("plugins").join("drivers"));
+    }
+
+    if let Some(raw) = data_dir_env {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let custom_dir = PathBuf::from(trimmed);
+            if custom_dir.is_absolute() {
+                push_unique(custom_dir.join("plugins"));
+            }
+        }
+    }
+
+    push_unique(default_plugins_dir);
+    roots
+}
+
+/// Return all plugin discovery roots in precedence order without creating any
+/// directories on disk.
+pub fn get_plugin_search_roots() -> Vec<PathBuf> {
+    let exe_path = std::env::current_exe().ok();
+    let exe_dir = exe_path.as_deref().and_then(Path::parent);
+    let data_dir_env = std::env::var_os(crate::storage_location::ENV_VAR)
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            std::env::var_os(crate::storage_location::LEGACY_ENV_VAR).filter(|v| !v.is_empty())
+        })
+        .map(|v| v.to_string_lossy().into_owned());
+    resolve_plugin_search_roots(exe_dir, data_dir_env.as_deref(), get_plugins_dir())
+}
+
 /// Directory holding custom connection icons, relative to which
 /// `connections.json` stores `connection-icons/<file>` paths.
 pub fn get_connection_icons_dir() -> PathBuf {

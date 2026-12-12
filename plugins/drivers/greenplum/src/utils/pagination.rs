@@ -22,6 +22,16 @@
 //! A plain `'..'` string is read with a literal backslash, which is
 //! PostgreSQL's default (`standard_conforming_strings = on`). With it off, a
 //! `\'` inside a plain string would be misread.
+//!
+//! # Greenplum MPP note
+//!
+//! On Greenplum 6 & 7, segments execute scans in parallel across Motion nodes.
+//! When the input query has no `ORDER BY`, separate `LIMIT/OFFSET` calls may
+//! receive rows in non-deterministic segment-arrival order; when the query
+//! specifies an `ORDER BY`, `build_paginated_query` preserves it verbatim at
+//! the outer level so ordering and pagination remain deterministic without
+//! injecting a synthetic `ORDER BY` (which would alter semantics for `DISTINCT`,
+//! `UNION`, or expressions).
 
 const MAX_OFFSET: u64 = i64::MAX as u64;
 
@@ -412,6 +422,11 @@ fn parse(sql: &str) -> Parsed<'_> {
 /// this page's clause. A user LIMIT caps the total rows returned across all
 /// pages; a user OFFSET is added to the per-page offset. Comments after the
 /// code are kept, after the clause.
+///
+/// Deterministic SQL transformation: existing `ORDER BY` clauses stay in place
+/// and no synthetic `ORDER BY` is invented when omitted (on Greenplum MPP,
+/// callers needing cross-page row stability should include an `ORDER BY` or use
+/// cursor-based `read_rows`).
 pub fn build_paginated_query(query: &str, page_size: u32, page: u32) -> String {
     let (page_size, page_offset) = limit_offset(page, page_size);
     let Parsed {

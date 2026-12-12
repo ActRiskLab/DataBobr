@@ -4,7 +4,6 @@ import {listen} from '@tauri-apps/api/event';
 import {UpdateContext, type UpdateCheckResult} from './UpdateContext';
 import {toErrorMessage} from '@/utils/errors';
 import {useTabularisClient} from '@/hooks/useTabularisClient';
-import {usePlatformCapabilities} from '@/hooks/usePlatformCapabilities';
 import type {SessionNegotiation} from '@/api/session';
 
 interface UpdateProviderProps {
@@ -14,7 +13,6 @@ interface UpdateProviderProps {
 
 export const UpdateProvider = ({children, session = null}: UpdateProviderProps) => {
     const client = useTabularisClient();
-    const platform = usePlatformCapabilities();
     const nativeUpdater = session?.capabilities.nativeUpdater ?? true;
     const updaterMode = nativeUpdater ? 'native' : 'server-managed';
     const serverInfo = session
@@ -135,31 +133,24 @@ export const UpdateProvider = ({children, session = null}: UpdateProviderProps) 
         }
     };
 
-    // Check on mount (startup) only when the host advertises the native updater.
+    // Automatic startup update checks are disabled in DataBobr (air-gap default);
+    // still detect the local installation source so InfoTab and the app menu know
+    // whether this build is package-managed.
     useEffect(() => {
         if (!nativeUpdater) return;
-
-        const performStartupCheck = async () => {
-            try {
-                // Detect installation source first; managed packages skip built-in updates
-                const source = await client.call('get_installation_source', undefined);
-                setInstallationSource(source ?? null);
-                if (source || platform.currentWindowLabel() !== 'main') return;
-
-                const config = await client.call('get_config', undefined);
-                if (config.autoCheckUpdatesOnStartup !== false) {
-                    // Default: check on startup
-                    await checkForUpdates(false);
-                }
-            } catch (err) {
-                console.error('Startup update check failed:', err);
-            }
+        let cancelled = false;
+        client
+            .call('get_installation_source', undefined)
+            .then((source) => {
+                if (!cancelled) setInstallationSource(source ?? null);
+            })
+            .catch((err) => {
+                console.error('Failed to detect installation source:', err);
+            });
+        return () => {
+            cancelled = true;
         };
-
-        // Delay startup checks so they do not block application initialization.
-        const timer = setTimeout(performStartupCheck, 2000);
-        return () => clearTimeout(timer);
-    }, [checkForUpdates, client, nativeUpdater, platform]);
+    }, [client, nativeUpdater]);
 
     return (
         <UpdateContext.Provider

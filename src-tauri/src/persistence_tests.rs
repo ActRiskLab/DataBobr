@@ -13,7 +13,7 @@ mod tests {
         let path = dir.path().join("connections.json");
         std::fs::write(
             &path,
-            r#"{"schemaVersion":3,"connections":[{"id":"conn-1","name":"prod","environment":"production","readReplicaLag":42,"params":{"driver":"mysql","host":"old","database":"testdb","awsRegion":"eu-west-1","connectionUri":"mysql://x"}},{"id":"conn-2","name":"delete","params":{"driver":"mysql","database":"testdb","awsRegion":"us-east-1"}}]}"#,
+            r#"{"schemaVersion":3,"connections":[{"id":"conn-1","name":"prod","environment":"production","readReplicaLag":42,"params":{"driver":"mysql","host":"old","database":"testdb","awsRegion":"eu-west-1","save_in_keychain":true,"connectionUri":"mysql://x"}},{"id":"conn-2","name":"delete","params":{"driver":"mysql","database":"testdb","awsRegion":"us-east-1"}}]}"#,
         )
         .unwrap();
 
@@ -106,11 +106,9 @@ mod tests {
             ..ConnectionsFile::default()
         };
 
-        save_connections_file(&path, &file).unwrap();
-
-        let saved = std::fs::read_to_string(&path).unwrap();
-        assert!(saved.contains("db-secret"));
-        assert!(saved.contains("ssh-secret"));
+        let err = save_connections_file(&path, &file).unwrap_err();
+        assert!(err.contains("TABULARIS_SECRET_STORE=file"));
+        assert!(!path.exists());
     }
 
     #[test]
@@ -119,7 +117,8 @@ mod tests {
         apply_secret_persistence(&mut params, false);
         assert_eq!(params.password.as_deref(), Some("db-secret"));
         assert_eq!(params.ssh_password.as_deref(), Some("ssh-secret"));
-        assert_eq!(params.save_in_keychain, Some(false));
+        assert_eq!(params.save_in_keychain, Some(true));
+        assert!(crate::persistence::try_apply_secret_persistence(&mut params, false).is_err());
     }
 
     #[test]

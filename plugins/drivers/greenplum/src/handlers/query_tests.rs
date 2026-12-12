@@ -860,10 +860,11 @@ fn nothing_travels_with_its_search_path_through_a_transaction_pooler() {
 #[test]
 fn prepend_search_path_statement_binds_the_schema_and_the_base_setting() {
     // Two parameters: the schema, quoted by the server, and the GUC that
-    // holds the base path. A schema spliced into the text would need quoting
-    // here instead.
+    // holds the base path (read via pg_settings so it works on PG 9.4 / GP 6
+    // where two-arg current_setting(name, true) does not exist).
     assert!(PREPEND_SEARCH_PATH_SQL.contains("quote_ident($1)"));
-    assert!(PREPEND_SEARCH_PATH_SQL.contains("current_setting($2, true)"));
+    assert!(PREPEND_SEARCH_PATH_SQL.contains("pg_settings"));
+    assert!(PREPEND_SEARCH_PATH_SQL.contains("name = $2"));
     assert!(!PREPEND_SEARCH_PATH_SQL.contains("$3"));
 }
 
@@ -968,4 +969,45 @@ fn tab_session_reads_the_manual_commit_flag() {
         Some(false)
     );
     assert_eq!(TabSession::from_params(&serde_json::json!({})), None);
+}
+
+#[test]
+fn can_wrap_statement_in_timeout_txn_allows_queries_and_excludes_non_txn_ddl() {
+    use super::can_wrap_statement_in_timeout_txn;
+
+    for allowed in [
+        "SELECT 1",
+        "WITH cte AS (SELECT 1) SELECT * FROM cte",
+        "INSERT INTO t VALUES (1)",
+        "UPDATE t SET x = 1",
+        "CREATE TEMP TABLE scratch (id int)",
+        "CREATE INDEX idx_t ON t (id)",
+        "REINDEX TABLE t",
+    ] {
+        assert!(
+            can_wrap_statement_in_timeout_txn(allowed),
+            "{allowed} should allow wrapping in BEGIN..COMMIT for SET LOCAL statement_timeout"
+        );
+    }
+
+    for disallowed in [
+        "BEGIN",
+        "COMMIT",
+        "ROLLBACK",
+        "VACUUM ANALYZE t",
+        "DISCARD TEMP",
+        "DISCARD ALL",
+        "CREATE DATABASE db2",
+        "DROP DATABASE db2",
+        "CREATE INDEX CONCURRENTLY idx_t ON t (id)",
+        "CREATE UNIQUE INDEX CONCURRENTLY idx_t ON t (id)",
+        "DROP INDEX CONCURRENTLY idx_t",
+        "REINDEX DATABASE testdb",
+        "ALTER SYSTEM SET work_mem = '64MB'",
+    ] {
+        assert!(
+            !can_wrap_statement_in_timeout_txn(disallowed),
+            "{disallowed} must not be wrapped in an implicit transaction"
+        );
+    }
 }

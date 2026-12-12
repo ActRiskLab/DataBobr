@@ -139,9 +139,10 @@ pub async fn bootstrap_application(
         // delays startup, and retried on every launch. Skipped without
         // external plugins (nothing could register it), and for operators who
         // set `TABULARIS_DISABLE_PLUGIN_AUTO_INSTALL`.
-        if should_auto_install_plugins(
+        if should_auto_install_plugins_in_mode(
             &options,
             crate::plugins::force_install::auto_install_disabled(),
+            crate::plugins::registry::is_offline_mode(),
         ) {
             let runtime = context.clone();
             tokio::spawn(async move {
@@ -162,6 +163,15 @@ pub(crate) fn should_auto_install_plugins(options: &BootstrapOptions, disabled: 
     options.run_connection_migrations && options.load_external_plugins && !disabled
 }
 
+/// Offline-aware gate for bootstrap replacement-plugin installation.
+pub(crate) fn should_auto_install_plugins_in_mode(
+    options: &BootstrapOptions,
+    disabled: bool,
+    offline: bool,
+) -> bool {
+    !offline && should_auto_install_plugins(options, disabled)
+}
+
 fn load_config(config_dir: &std::path::Path) -> AppConfig {
     let path = config_dir.join("config.json");
     let mut config = fs::read_to_string(path)
@@ -176,4 +186,29 @@ fn load_config(config_dir: &std::path::Path) -> AppConfig {
 async fn register_builtin_drivers() {
     registry::register_driver(mysql::MysqlDriver::new()).await;
     registry::register_driver(sqlite::SqliteDriver::new()).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_mode_blocks_bootstrap_auto_install() {
+        let default_opts = BootstrapOptions::default();
+        assert!(!should_auto_install_plugins_in_mode(
+            &default_opts,
+            false,
+            true
+        ));
+        assert!(should_auto_install_plugins_in_mode(
+            &default_opts,
+            false,
+            false
+        ));
+        assert!(!should_auto_install_plugins_in_mode(
+            &default_opts,
+            true,
+            false
+        ));
+    }
 }

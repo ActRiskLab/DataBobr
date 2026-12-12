@@ -322,3 +322,19 @@ fn the_cancel_bound_is_short_enough_not_to_pile_up_tasks() {
     assert!(CANCEL_TIMEOUT <= Duration::from_secs(10));
     assert!(CANCEL_TIMEOUT >= Duration::from_secs(1));
 }
+
+#[test]
+fn parses_query_timeout_secs_from_both_snake_and_camel_case() {
+    let r = parse_request(&req(json!({"query_timeout_secs": 12}))).unwrap();
+    assert_eq!(r.timeout_secs, Some(12));
+    assert_eq!(
+        crate::models::statement_timeout_sql(r.timeout_secs),
+        Some("SET LOCAL statement_timeout = '12000'".to_string())
+    );
+
+    let r2 = parse_request(&req(json!({"queryTimeoutSecs": 45}))).unwrap();
+    assert_eq!(r2.timeout_secs, Some(45));
+
+    let r_zero = parse_request(&req(json!({"query_timeout_secs": 0}))).unwrap();
+    assert_eq!(r_zero.timeout_secs, None);
+}

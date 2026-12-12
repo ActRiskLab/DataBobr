@@ -306,7 +306,7 @@ async fn get_connections_redacts_the_password_but_keeps_the_credential_profile_i
 async fn connection_groups_tags_ordering_and_duplication_share_one_service() {
     let (_temp, runtime, state) = fixture();
     let mut params = connection_params("plaintext-secret");
-    params.save_in_keychain = Some(false);
+    params.save_in_keychain = Some(true);
     let saved = execute(
         &runtime,
         &state,
@@ -650,7 +650,7 @@ fn keychain_failure_persists_passwords_and_reports_fallback_without_exposing_the
     let mut params = connection_params("db-secret");
     params.ssh_enabled = Some(true);
     params.ssh_password = Some("ssh-secret".into());
-    let saved = save_connection(
+    let err = save_connection(
         &runtime,
         &state,
         "Fallback".into(),
@@ -659,12 +659,9 @@ fn keychain_failure_persists_passwords_and_reports_fallback_without_exposing_the
         None,
         None,
     )
-    .unwrap();
-    assert_eq!(saved.params.save_in_keychain, Some(false));
-    assert_eq!(saved.params.password, None);
-    let persisted = find_connection(&load_file(&runtime).unwrap(), &saved.id).unwrap();
-    assert_eq!(persisted.params.password.as_deref(), Some("db-secret"));
-    assert_eq!(persisted.params.ssh_password.as_deref(), Some("ssh-secret"));
+    .unwrap_err();
+    assert!(err.contains("TABULARIS_SECRET_STORE=file"));
+    assert!(!runtime.paths.connections_file().exists());
     assert!(secrets.memory.values.lock().unwrap().is_empty());
 }
 
@@ -735,7 +732,7 @@ fn update_omitted_password_retains_the_secret_when_disabling_keychain() {
     .unwrap();
     let mut params = saved.params;
     params.save_in_keychain = Some(false);
-    update_connection(
+    let err = update_connection(
         &runtime,
         &state,
         saved.id.clone(),
@@ -745,15 +742,17 @@ fn update_omitted_password_retains_the_secret_when_disabling_keychain() {
         None,
         None,
     )
-    .unwrap();
+    .unwrap_err();
+    assert!(err.contains("TABULARIS_SECRET_STORE=file"));
     let persisted = find_connection(&load_file(&runtime).unwrap(), &saved.id).unwrap();
-    assert_eq!(persisted.params.password.as_deref(), Some("secret"));
+    assert!(persisted.params.password.is_none());
     assert_eq!(
         runtime
             .secrets
             .get(&secret_account(&saved.id, DB_SECRET_SUFFIX))
-            .unwrap(),
-        None
+            .unwrap()
+            .as_deref(),
+        Some("secret")
     );
 }
 
@@ -1402,16 +1401,27 @@ fn profile_connection(
 
 fn store_profile_fixture(
     runtime: &RuntimeContext,
-    connections: Vec<SavedConnection>,
+    mut connections: Vec<SavedConnection>,
     profiles: Vec<CredentialProfile>,
 ) {
-    crate::persistence::save_connections_file(
+    for conn in &mut connections {
+        if conn.params.save_in_keychain.unwrap_or(false)
+            || conn.params.credential_profile_id.is_some()
+        {
+            conn.params.password = None;
+        }
+    }
+    let file = ConnectionsFile {
+        connections,
+        credential_profiles: profiles,
+        ..ConnectionsFile::default()
+    };
+    if let Some(parent) = runtime.paths.connections_file().parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(
         &runtime.paths.connections_file(),
-        &ConnectionsFile {
-            connections,
-            credential_profiles: profiles,
-            ..ConnectionsFile::default()
-        },
+        serde_json::to_string_pretty(&file).unwrap(),
     )
     .unwrap();
 }

@@ -264,6 +264,17 @@ pub struct AppConfig {
     /// connections that are allowed to write.
     pub mcp_readonly_connections: Option<Vec<String>>,
 
+    // ----- MCP Access Mode -----
+    /// Default access mode for MCP tool calls when a connection does not
+    /// specify its own `access_mode`. When `None`, `mcp_readonly_default`
+    /// remains backward-compatible.
+    #[serde(default)]
+    pub mcp_access_mode_default: Option<crate::models::AccessMode>,
+    /// Opt-in gate required before `AccessMode::FullAccess` can execute
+    /// without client-side blocking or approval prompts. Defaults to `false`.
+    #[serde(default)]
+    pub allow_mcp_full_access: bool,
+
     // ----- MCP Approval Gate -----
     /// `"off"` | `"writes_only"` | `"all"`. Default: `"writes_only"`.
     pub mcp_approval_mode: Option<String>,
@@ -457,6 +468,23 @@ pub fn is_connection_readonly(config: &AppConfig, connection_id: &str) -> bool {
         !listed
     } else {
         listed
+    }
+}
+
+/// Resolves the default `AccessMode` for `connection_id` from `AppConfig`,
+/// keeping `mcp_readonly_default` / `mcp_readonly_connections`
+/// backward-compatible when `mcp_access_mode_default` is `None`.
+pub fn default_mcp_access_mode(
+    config: &AppConfig,
+    connection_id: &str,
+) -> crate::models::AccessMode {
+    if let Some(mode) = config.mcp_access_mode_default {
+        return mode;
+    }
+    if is_connection_readonly(config, connection_id) {
+        crate::models::AccessMode::ReadOnly
+    } else {
+        crate::models::AccessMode::ApproveForMe
     }
 }
 
@@ -935,6 +963,54 @@ mod tests {
         config.mcp_readonly_connections = Some(vec!["c1".into()]);
         assert!(!is_connection_readonly(&config, "c1"));
         assert!(is_connection_readonly(&config, "c2"));
+    }
+
+    #[test]
+    fn mcp_access_mode_fields_default_and_round_trip() {
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.mcp_access_mode_default, None);
+        assert!(!legacy.allow_mcp_full_access);
+
+        let json = r#"{
+            "mcpAccessModeDefault": "sandbox_write",
+            "allowMcpFullAccess": true
+        }"#;
+        let config: AppConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            config.mcp_access_mode_default,
+            Some(crate::models::AccessMode::SandboxWrite)
+        );
+        assert!(config.allow_mcp_full_access);
+
+        let saved = serde_json::to_string(&config).unwrap();
+        assert!(saved.contains("mcpAccessModeDefault"));
+        assert!(saved.contains("allowMcpFullAccess"));
+    }
+
+    #[test]
+    fn default_mcp_access_mode_preserves_legacy_readonly_default() {
+        let mut config = AppConfig::default();
+        assert_eq!(
+            default_mcp_access_mode(&config, "c1"),
+            crate::models::AccessMode::ApproveForMe
+        );
+
+        config.mcp_readonly_default = Some(true);
+        config.mcp_readonly_connections = Some(vec!["c1".into()]);
+        assert_eq!(
+            default_mcp_access_mode(&config, "c1"),
+            crate::models::AccessMode::ApproveForMe
+        );
+        assert_eq!(
+            default_mcp_access_mode(&config, "c2"),
+            crate::models::AccessMode::ReadOnly
+        );
+
+        config.mcp_access_mode_default = Some(crate::models::AccessMode::SandboxWrite);
+        assert_eq!(
+            default_mcp_access_mode(&config, "c2"),
+            crate::models::AccessMode::SandboxWrite
+        );
     }
 
     #[test]

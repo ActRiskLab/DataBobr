@@ -21,6 +21,21 @@ use crate::drivers::driver_trait::{DriverCapabilities, SqlDialect};
 use crate::drivers::sql_syntax::SqlSyntax;
 use crate::paths::get_app_config_dir;
 
+use sqlparser::ast::{
+    AlterTableOperation, Assignment, CreateTable, Delete, Distinct, Expr, FromTable, Function,
+    FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, GroupByExpr,
+    HavingBound, Insert, JoinConstraint, JoinOperator, JsonPathElem, ListAggOnOverflow,
+    MergeAction, MergeClause, MergeInsertKind, ObjectName, ObjectType, OnInsert, PivotValueSource,
+    Query, Select, SelectItem, SetExpr, ShowStatementFilter, ShowStatementFilterPosition,
+    ShowStatementOptions, Statement, Subscript, TableFactor, TableWithJoins, TopQuantity,
+    UtilityOption, WindowType,
+};
+use sqlparser::dialect::{
+    BigQueryDialect, GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect,
+    SQLiteDialect,
+};
+use sqlparser::parser::Parser;
+
 const ACTIVITY_FILENAME: &str = "ai_activity.jsonl";
 const SESSION_STATE_FILENAME: &str = ".mcp_session_state.json";
 const MAX_ROTATED_FILES: usize = 5;
@@ -388,7 +403,7 @@ pub fn classify_query_kind(sql: &str) -> &'static str {
 /// count. `None`, `Generic`, `Oracle` and any dialect without a dedicated
 /// profile set are lexed under all profiles.
 pub fn classify_query_kind_for_dialect(sql: &str, dialect: Option<SqlDialect>) -> &'static str {
-    classify_with_profiles(sql, lex_profiles_for(dialect))
+    classify_with_profiles_and_ast(sql, lex_profiles_for(dialect), dialect, None)
 }
 
 /// Classify `sql` for a connection whose driver declares `caps`: the
@@ -399,7 +414,28 @@ pub fn classify_query_kind_for_capabilities(
     sql: &str,
     caps: Option<&DriverCapabilities>,
 ) -> &'static str {
-    classify_with_profiles(sql, &lex_profiles_for_capabilities(caps))
+    classify_with_profiles_and_ast(
+        sql,
+        &lex_profiles_for_capabilities(caps),
+        caps.and_then(|c| c.sql_dialect),
+        caps,
+    )
+}
+
+/// A read only when every profile reads `sql` as exactly one read statement
+/// AND `sqlparser` AST validation confirms a single clean read statement
+/// with no side-effect functions, locking clauses, or writes.
+fn classify_with_profiles_and_ast(
+    sql: &str,
+    profiles: &[LexProfile],
+    dialect: Option<SqlDialect>,
+    caps: Option<&DriverCapabilities>,
+) -> &'static str {
+    let lex_kind = classify_with_profiles(sql, profiles);
+    if lex_kind != "select" {
+        return lex_kind;
+    }
+    validate_read_ast(sql, profiles, dialect, caps)
 }
 
 /// A read only when every profile reads `sql` as exactly one read statement.
@@ -592,10 +628,11 @@ fn classify_cte(stripped_upper: &str) -> &'static str {
     classify_select_side_effects(stripped_upper)
 }
 
-/// PostgreSQL functions that act outside the current transaction (signal
-/// other sessions, reload config, touch server files, open a second
-/// connection). A read-only transaction does not stop them, so a query that
-/// calls one is never a clean read.
+/// Functions that act outside the current transaction or execute dynamic
+/// SQL / OS / file / network side effects (`query_to_xml*`, `pg_read_file`,
+/// `lo_*`, `dblink*`, `xp_cmdshell`, `sp_oacreate`, `openrowset`, etc.).
+/// A read-only transaction does not stop them, so a query that calls one is
+/// never a clean read.
 const SIDE_EFFECT_FUNCTIONS: &[&str] = &[
     "PG_TERMINATE_BACKEND",
     "PG_CANCEL_BACKEND",
@@ -624,6 +661,17 @@ const SIDE_EFFECT_FUNCTIONS: &[&str] = &[
     "DBLINK_CONNECT",
     "DBLINK_CONNECT_U",
     "DBLINK_SEND_QUERY",
+    "QUERY_TO_XML",
+    "QUERY_TO_XMLSCHEMA",
+    "QUERY_TO_XML_AND_XMLSCHEMA",
+    "TABLE_TO_XML",
+    "TABLE_TO_XMLSCHEMA",
+    "CURSOR_TO_XML",
+    "CURSOR_TO_XMLSCHEMA",
+    "XP_CMDSHELL",
+    "SP_OACREATE",
+    "OPENROWSET",
+    "OPENDATASOURCE",
     "SETVAL",
     "NEXTVAL",
     "WRITEFILE",
@@ -1384,6 +1432,1220 @@ fn has_quoted_function_call(sql: &str, profile: &LexProfile) -> bool {
         }
     }
     false
+}
+
+// ---------------------------------------------------------------------------
+// sqlparser AST hardening & sandbox write target analysis
+// ---------------------------------------------------------------------------
+
+/// Parses `sql` into a `sqlparser` AST using the dialect matching `dialect`
+/// (and `caps` when available). Fails closed on lex/parse errors.
+fn parse_statements_for_dialect(
+    sql: &str,
+    dialect: Option<SqlDialect>,
+    caps: Option<&DriverCapabilities>,
+) -> Result<Vec<Statement>, ()> {
+    let triple_quoted = caps
+        .and_then(|c| c.sql_syntax.as_ref())
+        .and_then(|s| s.triple_quoted_strings)
+        .unwrap_or(false);
+
+    match dialect {
+        Some(SqlDialect::Postgres) => {
+            let d = PostgreSqlDialect {};
+            Parser::parse_sql(&d, sql).map_err(|_| ())
+        }
+        Some(SqlDialect::Mssql) => {
+            let d = MsSqlDialect {};
+            Parser::parse_sql(&d, sql).map_err(|_| ())
+        }
+        Some(SqlDialect::Mysql) => {
+            if triple_quoted {
+                let d = BigQueryDialect {};
+                Parser::parse_sql(&d, sql).map_err(|_| ())
+            } else {
+                let d = MySqlDialect {};
+                Parser::parse_sql(&d, sql).map_err(|_| ())
+            }
+        }
+        Some(SqlDialect::Sqlite) => {
+            let d = SQLiteDialect {};
+            Parser::parse_sql(&d, sql).map_err(|_| ())
+        }
+        None | Some(SqlDialect::Generic) | Some(SqlDialect::Oracle) => {
+            let generic = GenericDialect {};
+            match Parser::parse_sql(&generic, sql) {
+                Ok(stmts) => Ok(stmts),
+                Err(_) if sql.contains("'''") || sql.contains("\"\"\"") => {
+                    let bq = BigQueryDialect {};
+                    Parser::parse_sql(&bq, sql).map_err(|_| ())
+                }
+                Err(_) => Err(()),
+            }
+        }
+    }
+}
+
+/// Validates a statement that passed the lexer as `"select"` using `sqlparser`
+/// AST inspection. Rejects multi-statement ASTs (`stmts.len() != 1`), parse
+/// errors (fail-closed -> `"unknown"`), locking clauses, `INTO`, DML/DDL, and
+/// any `SIDE_EFFECT_FUNCTIONS` call anywhere in the AST.
+fn validate_read_ast(
+    sql: &str,
+    profiles: &[LexProfile],
+    dialect: Option<SqlDialect>,
+    caps: Option<&DriverCapabilities>,
+) -> &'static str {
+    if (dialect.is_none() || matches!(dialect, Some(SqlDialect::Sqlite)))
+        && is_safe_introspection_pragma_call(sql, profiles)
+    {
+        return "select";
+    }
+
+    let Ok(stmts) = parse_statements_for_dialect(sql, dialect, caps) else {
+        return "unknown";
+    };
+    if stmts.len() != 1 {
+        return "unknown";
+    }
+    classify_ast_statement(&stmts[0])
+}
+
+/// `sqlparser` 0.53's `parse_pragma_value` only accepts literal values, not bare
+/// table identifiers like `PRAGMA table_info(users)`. Allow that narrow SQLite
+/// introspection form only when every profile sees a single `PRAGMA` statement
+/// whose parenthesized argument (if any) is a single simple identifier or
+/// string literal and whose name is in `INTROSPECTION_PRAGMAS`.
+fn is_safe_introspection_pragma_call(sql: &str, profiles: &[LexProfile]) -> bool {
+    for profile in profiles {
+        let stripped = strip_with_profile(sql, profile, false);
+        if has_trailing_statements(&stripped) {
+            return false;
+        }
+        let upper = stripped.trim().to_uppercase();
+        if first_keyword(&upper) != "PRAGMA" {
+            return false;
+        }
+        if classify_pragma(&upper) != "select" {
+            return false;
+        }
+        let body = upper["PRAGMA".len()..].trim().trim_end_matches(';').trim_end();
+        if let Some(open_idx) = body.find('(') {
+            if !body.ends_with(')') {
+                return false;
+            }
+            let inner = body[open_idx + 1..body.len() - 1].trim();
+            let inner_raw_ok = inner.is_empty()
+                || inner
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !inner_raw_ok {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_explain_analyze(analyze: bool, options: &Option<Vec<UtilityOption>>) -> bool {
+    analyze
+        || options
+            .as_ref()
+            .is_some_and(|opts| opts.iter().any(|o| o.name.value.eq_ignore_ascii_case("ANALYZE")))
+}
+
+fn classify_ast_statement(stmt: &Statement) -> &'static str {
+    match stmt {
+        Statement::Query(query) => classify_ast_query(query),
+        Statement::Explain {
+            analyze,
+            options,
+            statement,
+            ..
+        } => {
+            if is_explain_analyze(*analyze, options) {
+                classify_ast_statement(statement)
+            } else {
+                "select"
+            }
+        }
+        Statement::ExplainTable { .. }
+        | Statement::ShowCreate { .. }
+        | Statement::ShowVariable { .. } => "select",
+        Statement::ShowTables { show_options, .. }
+        | Statement::ShowViews { show_options, .. }
+        | Statement::ShowColumns { show_options, .. }
+        | Statement::ShowDatabases { show_options, .. }
+        | Statement::ShowSchemas { show_options, .. } => {
+            if show_options_has_side_effect(show_options) {
+                "write"
+            } else {
+                "select"
+            }
+        }
+        Statement::ShowStatus { filter, .. }
+        | Statement::ShowVariables { filter, .. }
+        | Statement::ShowCollation { filter }
+        | Statement::ShowFunctions { filter } => {
+            if filter.as_ref().is_some_and(show_filter_has_side_effect) {
+                "write"
+            } else {
+                "select"
+            }
+        }
+        Statement::Pragma { name, value, is_eq } => {
+            if *is_eq {
+                return "write";
+            }
+            if value.is_some() {
+                let is_introspection = name
+                    .0
+                    .last()
+                    .is_some_and(|id| INTROSPECTION_PRAGMAS.contains(&id.value.to_ascii_uppercase().as_str()));
+                if !is_introspection {
+                    return "write";
+                }
+            }
+            "select"
+        }
+        Statement::Insert(_)
+        | Statement::Update { .. }
+        | Statement::Delete(_)
+        | Statement::Merge { .. } => "write",
+        Statement::CreateTable(_)
+        | Statement::CreateView { .. }
+        | Statement::CreateIndex(_)
+        | Statement::CreateSchema { .. }
+        | Statement::CreateDatabase { .. }
+        | Statement::CreateFunction(_)
+        | Statement::CreateTrigger { .. }
+        | Statement::CreateProcedure { .. }
+        | Statement::CreateRole { .. }
+        | Statement::CreateSequence { .. }
+        | Statement::CreateType { .. }
+        | Statement::CreateExtension { .. }
+        | Statement::CreateMacro { .. }
+        | Statement::CreateStage { .. }
+        | Statement::CreatePolicy { .. }
+        | Statement::CreateVirtualTable { .. }
+        | Statement::Drop { .. }
+        | Statement::DropFunction { .. }
+        | Statement::DropProcedure { .. }
+        | Statement::DropTrigger { .. }
+        | Statement::DropPolicy { .. }
+        | Statement::DropSecret { .. }
+        | Statement::AlterTable { .. }
+        | Statement::AlterView { .. }
+        | Statement::AlterIndex { .. }
+        | Statement::AlterRole { .. }
+        | Statement::AlterPolicy { .. }
+        | Statement::Truncate { .. }
+        | Statement::Grant { .. }
+        | Statement::Revoke { .. }
+        | Statement::Comment { .. } => "ddl",
+        _ => "unknown",
+    }
+}
+
+fn show_options_has_side_effect(opts: &ShowStatementOptions) -> bool {
+    if opts.limit.as_ref().is_some_and(expr_has_unsafe_read) {
+        return true;
+    }
+    match &opts.filter_position {
+        Some(ShowStatementFilterPosition::Infix(f))
+        | Some(ShowStatementFilterPosition::Suffix(f)) => show_filter_has_side_effect(f),
+        None => false,
+    }
+}
+
+fn show_filter_has_side_effect(filter: &ShowStatementFilter) -> bool {
+    match filter {
+        ShowStatementFilter::Where(expr) => expr_has_unsafe_read(expr),
+        ShowStatementFilter::Like(_)
+        | ShowStatementFilter::ILike(_)
+        | ShowStatementFilter::NoKeyword(_) => false,
+    }
+}
+
+fn classify_ast_query(query: &Query) -> &'static str {
+    if !query.locks.is_empty() {
+        return "write";
+    }
+    if let Some(with) = &query.with {
+        for cte in &with.cte_tables {
+            let kind = classify_ast_query(&cte.query);
+            if kind != "select" {
+                return kind;
+            }
+        }
+    }
+    let body_kind = classify_ast_set_expr(&query.body);
+    if body_kind != "select" {
+        return body_kind;
+    }
+    if let Some(order_by) = &query.order_by {
+        if order_by.exprs.iter().any(|o| expr_has_unsafe_read(&o.expr)) {
+            return "write";
+        }
+    }
+    if query.limit.as_ref().is_some_and(expr_has_unsafe_read)
+        || query.limit_by.iter().any(expr_has_unsafe_read)
+        || query
+            .offset
+            .as_ref()
+            .is_some_and(|off| expr_has_unsafe_read(&off.value))
+        || query
+            .fetch
+            .as_ref()
+            .and_then(|f| f.quantity.as_ref())
+            .is_some_and(expr_has_unsafe_read)
+    {
+        return "write";
+    }
+    "select"
+}
+
+fn classify_ast_set_expr(set_expr: &SetExpr) -> &'static str {
+    match set_expr {
+        SetExpr::Select(select) => classify_ast_select(select),
+        SetExpr::Query(query) => classify_ast_query(query),
+        SetExpr::SetOperation { left, right, .. } => {
+            let l = classify_ast_set_expr(left);
+            if l != "select" {
+                return l;
+            }
+            classify_ast_set_expr(right)
+        }
+        SetExpr::Values(values) => {
+            if values
+                .rows
+                .iter()
+                .any(|row| row.iter().any(expr_has_unsafe_read))
+            {
+                "write"
+            } else {
+                "select"
+            }
+        }
+        SetExpr::Insert(_) | SetExpr::Update(_) => "write",
+        SetExpr::Table(_) => "select",
+    }
+}
+
+fn classify_ast_select(select: &Select) -> &'static str {
+    if select.into.is_some() {
+        return "write";
+    }
+    if select_has_unsafe_read(select) {
+        return "write";
+    }
+    "select"
+}
+
+fn select_has_unsafe_read(select: &Select) -> bool {
+    if let Some(Distinct::On(exprs)) = &select.distinct {
+        if exprs.iter().any(expr_has_unsafe_read) {
+            return true;
+        }
+    }
+    if let Some(top) = &select.top {
+        if let Some(TopQuantity::Expr(expr)) = &top.quantity {
+            if expr_has_unsafe_read(expr) {
+                return true;
+            }
+        }
+    }
+    for item in &select.projection {
+        match item {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                if expr_has_unsafe_read(expr) {
+                    return true;
+                }
+            }
+            SelectItem::QualifiedWildcard(_, _) | SelectItem::Wildcard(_) => {}
+        }
+    }
+    if select.from.iter().any(table_with_joins_has_unsafe_read) {
+        return true;
+    }
+    if select
+        .lateral_views
+        .iter()
+        .any(|lv| expr_has_unsafe_read(&lv.lateral_view))
+    {
+        return true;
+    }
+    if select.prewhere.as_ref().is_some_and(expr_has_unsafe_read)
+        || select.selection.as_ref().is_some_and(expr_has_unsafe_read)
+        || select.having.as_ref().is_some_and(expr_has_unsafe_read)
+        || select.qualify.as_ref().is_some_and(expr_has_unsafe_read)
+    {
+        return true;
+    }
+    if let GroupByExpr::Expressions(exprs, _) = &select.group_by {
+        if exprs.iter().any(expr_has_unsafe_read) {
+            return true;
+        }
+    }
+    if select.cluster_by.iter().any(expr_has_unsafe_read)
+        || select.distribute_by.iter().any(expr_has_unsafe_read)
+        || select.sort_by.iter().any(expr_has_unsafe_read)
+    {
+        return true;
+    }
+    if let Some(cb) = &select.connect_by {
+        if expr_has_unsafe_read(&cb.condition)
+            || cb.relationships.iter().any(expr_has_unsafe_read)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn table_with_joins_has_unsafe_read(twj: &TableWithJoins) -> bool {
+    if table_factor_has_unsafe_read(&twj.relation) {
+        return true;
+    }
+    for join in &twj.joins {
+        if table_factor_has_unsafe_read(&join.relation) {
+            return true;
+        }
+        match &join.join_operator {
+            JoinOperator::Inner(c)
+            | JoinOperator::LeftOuter(c)
+            | JoinOperator::RightOuter(c)
+            | JoinOperator::FullOuter(c)
+            | JoinOperator::Semi(c)
+            | JoinOperator::LeftSemi(c)
+            | JoinOperator::RightSemi(c)
+            | JoinOperator::Anti(c)
+            | JoinOperator::LeftAnti(c)
+            | JoinOperator::RightAnti(c) => {
+                if let JoinConstraint::On(expr) = c {
+                    if expr_has_unsafe_read(expr) {
+                        return true;
+                    }
+                }
+            }
+            JoinOperator::AsOf {
+                match_condition,
+                constraint,
+            } => {
+                if expr_has_unsafe_read(match_condition) {
+                    return true;
+                }
+                if let JoinConstraint::On(expr) = constraint {
+                    if expr_has_unsafe_read(expr) {
+                        return true;
+                    }
+                }
+            }
+            JoinOperator::CrossJoin | JoinOperator::CrossApply | JoinOperator::OuterApply => {}
+        }
+    }
+    false
+}
+
+fn table_factor_has_unsafe_read(tf: &TableFactor) -> bool {
+    match tf {
+        TableFactor::Table {
+            name,
+            args,
+            with_hints,
+            ..
+        } => {
+            if let Some(tf_args) = args {
+                if is_side_effect_function_name(name)
+                    || tf_args.args.iter().any(function_arg_has_unsafe_read)
+                {
+                    return true;
+                }
+            }
+            with_hints.iter().any(expr_has_unsafe_read)
+        }
+        TableFactor::Derived { subquery, .. } => classify_ast_query(subquery) != "select",
+        TableFactor::TableFunction { expr, .. } => expr_has_unsafe_read(expr),
+        TableFactor::Function { name, args, .. } => {
+            is_side_effect_function_name(name) || args.iter().any(function_arg_has_unsafe_read)
+        }
+        TableFactor::UNNEST { array_exprs, .. } => array_exprs.iter().any(expr_has_unsafe_read),
+        TableFactor::JsonTable { json_expr, .. }
+        | TableFactor::OpenJsonTable { json_expr, .. } => expr_has_unsafe_read(json_expr),
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => table_with_joins_has_unsafe_read(table_with_joins),
+        TableFactor::Pivot {
+            table,
+            aggregate_functions,
+            value_source,
+            default_on_null,
+            ..
+        } => {
+            table_factor_has_unsafe_read(table)
+                || aggregate_functions
+                    .iter()
+                    .any(|e| expr_has_unsafe_read(&e.expr))
+                || default_on_null.as_ref().is_some_and(expr_has_unsafe_read)
+                || match value_source {
+                    PivotValueSource::List(items) => {
+                        items.iter().any(|e| expr_has_unsafe_read(&e.expr))
+                    }
+                    PivotValueSource::Any(orders) => {
+                        orders.iter().any(|o| expr_has_unsafe_read(&o.expr))
+                    }
+                    PivotValueSource::Subquery(q) => classify_ast_query(q) != "select",
+                }
+        }
+        TableFactor::Unpivot { table, .. } => table_factor_has_unsafe_read(table),
+        TableFactor::MatchRecognize {
+            table,
+            partition_by,
+            order_by,
+            measures,
+            symbols,
+            ..
+        } => {
+            table_factor_has_unsafe_read(table)
+                || partition_by.iter().any(expr_has_unsafe_read)
+                || order_by.iter().any(|o| expr_has_unsafe_read(&o.expr))
+                || measures.iter().any(|m| expr_has_unsafe_read(&m.expr))
+                || symbols.iter().any(|s| expr_has_unsafe_read(&s.definition))
+        }
+    }
+}
+
+fn is_side_effect_function_name(name: &ObjectName) -> bool {
+    let Some(ident) = name.0.last() else {
+        return false;
+    };
+    let upper = ident.value.to_ascii_uppercase();
+    SIDE_EFFECT_FUNCTIONS.contains(&upper.as_str())
+}
+
+fn function_has_unsafe_read(func: &Function) -> bool {
+    if is_side_effect_function_name(&func.name) {
+        return true;
+    }
+    if function_args_has_unsafe_read(&func.parameters)
+        || function_args_has_unsafe_read(&func.args)
+    {
+        return true;
+    }
+    if func.filter.as_ref().is_some_and(|e| expr_has_unsafe_read(e)) {
+        return true;
+    }
+    if let Some(WindowType::WindowSpec(spec)) = &func.over {
+        if spec.partition_by.iter().any(expr_has_unsafe_read)
+            || spec.order_by.iter().any(|o| expr_has_unsafe_read(&o.expr))
+        {
+            return true;
+        }
+    }
+    func.within_group
+        .iter()
+        .any(|o| expr_has_unsafe_read(&o.expr))
+}
+
+fn function_args_has_unsafe_read(args: &FunctionArguments) -> bool {
+    match args {
+        FunctionArguments::None => false,
+        FunctionArguments::Subquery(q) => classify_ast_query(q) != "select",
+        FunctionArguments::List(list) => {
+            list.args.iter().any(function_arg_has_unsafe_read)
+                || list.clauses.iter().any(|clause| match clause {
+                    FunctionArgumentClause::IgnoreOrRespectNulls(_)
+                    | FunctionArgumentClause::Separator(_)
+                    | FunctionArgumentClause::JsonNullClause(_) => false,
+                    FunctionArgumentClause::OrderBy(orders) => {
+                        orders.iter().any(|o| expr_has_unsafe_read(&o.expr))
+                    }
+                    FunctionArgumentClause::Limit(expr) => expr_has_unsafe_read(expr),
+                    FunctionArgumentClause::OnOverflow(ListAggOnOverflow::Error) => false,
+                    FunctionArgumentClause::OnOverflow(ListAggOnOverflow::Truncate {
+                        filler,
+                        ..
+                    }) => filler.as_ref().is_some_and(|e| expr_has_unsafe_read(e)),
+                    FunctionArgumentClause::Having(HavingBound(_, expr)) => {
+                        expr_has_unsafe_read(expr)
+                    }
+                })
+        }
+    }
+}
+
+fn function_arg_has_unsafe_read(arg: &FunctionArg) -> bool {
+    match arg {
+        FunctionArg::Named { arg, .. } => function_arg_expr_has_unsafe_read(arg),
+        FunctionArg::ExprNamed { name, arg, .. } => {
+            expr_has_unsafe_read(name) || function_arg_expr_has_unsafe_read(arg)
+        }
+        FunctionArg::Unnamed(arg) => function_arg_expr_has_unsafe_read(arg),
+    }
+}
+
+fn function_arg_expr_has_unsafe_read(arg: &FunctionArgExpr) -> bool {
+    match arg {
+        FunctionArgExpr::Expr(expr) => expr_has_unsafe_read(expr),
+        FunctionArgExpr::QualifiedWildcard(_) | FunctionArgExpr::Wildcard => false,
+    }
+}
+
+fn expr_has_unsafe_read(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identifier(_)
+        | Expr::CompoundIdentifier(_)
+        | Expr::Value(_)
+        | Expr::IntroducedString { .. }
+        | Expr::TypedString { .. }
+        | Expr::Wildcard(_)
+        | Expr::QualifiedWildcard(_, _)
+        | Expr::MatchAgainst { .. } => false,
+
+        Expr::Function(func) => function_has_unsafe_read(func),
+        Expr::Method(method) => {
+            expr_has_unsafe_read(&method.expr)
+                || method.method_chain.iter().any(function_has_unsafe_read)
+        }
+        Expr::Subquery(q) | Expr::Exists { subquery: q, .. } => {
+            classify_ast_query(q) != "select"
+        }
+        Expr::InSubquery { expr, subquery, .. } => {
+            expr_has_unsafe_read(expr) || classify_ast_query(subquery) != "select"
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_has_unsafe_read(expr) || list.iter().any(expr_has_unsafe_read)
+        }
+        Expr::InUnnest {
+            expr, array_expr, ..
+        } => expr_has_unsafe_read(expr) || expr_has_unsafe_read(array_expr),
+        Expr::Between {
+            expr, low, high, ..
+        } => expr_has_unsafe_read(expr) || expr_has_unsafe_read(low) || expr_has_unsafe_read(high),
+        Expr::BinaryOp { left, right, .. } => {
+            expr_has_unsafe_read(left) || expr_has_unsafe_read(right)
+        }
+        Expr::Like { expr, pattern, .. }
+        | Expr::ILike { expr, pattern, .. }
+        | Expr::SimilarTo { expr, pattern, .. }
+        | Expr::RLike { expr, pattern, .. } => {
+            expr_has_unsafe_read(expr) || expr_has_unsafe_read(pattern)
+        }
+        Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => {
+            expr_has_unsafe_read(left) || expr_has_unsafe_read(right)
+        }
+        Expr::UnaryOp { expr, .. }
+        | Expr::Nested(expr)
+        | Expr::IsFalse(expr)
+        | Expr::IsNotFalse(expr)
+        | Expr::IsTrue(expr)
+        | Expr::IsNotTrue(expr)
+        | Expr::IsNull(expr)
+        | Expr::IsNotNull(expr)
+        | Expr::IsUnknown(expr)
+        | Expr::IsNotUnknown(expr)
+        | Expr::Cast { expr, .. }
+        | Expr::Extract { expr, .. }
+        | Expr::Ceil { expr, .. }
+        | Expr::Floor { expr, .. }
+        | Expr::Collate { expr, .. }
+        | Expr::OuterJoin(expr)
+        | Expr::Prior(expr)
+        | Expr::CompositeAccess { expr, .. }
+        | Expr::Named { expr, .. } => expr_has_unsafe_read(expr),
+        Expr::IsDistinctFrom(a, b) | Expr::IsNotDistinctFrom(a, b) => {
+            expr_has_unsafe_read(a) || expr_has_unsafe_read(b)
+        }
+        Expr::Position { expr, r#in } => expr_has_unsafe_read(expr) || expr_has_unsafe_read(r#in),
+        Expr::Convert { expr, styles, .. } => {
+            expr_has_unsafe_read(expr) || styles.iter().any(expr_has_unsafe_read)
+        }
+        Expr::AtTimeZone {
+            timestamp,
+            time_zone,
+        } => expr_has_unsafe_read(timestamp) || expr_has_unsafe_read(time_zone),
+        Expr::Substring {
+            expr,
+            substring_from,
+            substring_for,
+            ..
+        } => {
+            expr_has_unsafe_read(expr)
+                || substring_from.as_ref().is_some_and(|e| expr_has_unsafe_read(e))
+                || substring_for.as_ref().is_some_and(|e| expr_has_unsafe_read(e))
+        }
+        Expr::Trim {
+            expr,
+            trim_what,
+            trim_characters,
+            ..
+        } => {
+            expr_has_unsafe_read(expr)
+                || trim_what.as_ref().is_some_and(|e| expr_has_unsafe_read(e))
+                || trim_characters
+                    .as_ref()
+                    .is_some_and(|chars| chars.iter().any(expr_has_unsafe_read))
+        }
+        Expr::Overlay {
+            expr,
+            overlay_what,
+            overlay_from,
+            overlay_for,
+        } => {
+            expr_has_unsafe_read(expr)
+                || expr_has_unsafe_read(overlay_what)
+                || expr_has_unsafe_read(overlay_from)
+                || overlay_for.as_ref().is_some_and(|e| expr_has_unsafe_read(e))
+        }
+        Expr::Lambda(lambda) => expr_has_unsafe_read(&lambda.body),
+        Expr::Case {
+            operand,
+            conditions,
+            results,
+            else_result,
+        } => {
+            operand.as_ref().is_some_and(|e| expr_has_unsafe_read(e))
+                || conditions.iter().any(expr_has_unsafe_read)
+                || results.iter().any(expr_has_unsafe_read)
+                || else_result.as_ref().is_some_and(|e| expr_has_unsafe_read(e))
+        }
+        Expr::GroupingSets(sets) | Expr::Cube(sets) | Expr::Rollup(sets) => {
+            sets.iter().any(|s| s.iter().any(expr_has_unsafe_read))
+        }
+        Expr::Tuple(exprs) => exprs.iter().any(expr_has_unsafe_read),
+        Expr::Array(arr) => arr.elem.iter().any(expr_has_unsafe_read),
+        Expr::Struct { values, .. } => values.iter().any(expr_has_unsafe_read),
+        Expr::Dictionary(fields) => fields.iter().any(|f| expr_has_unsafe_read(&f.value)),
+        Expr::Map(map) => map
+            .entries
+            .iter()
+            .any(|e| expr_has_unsafe_read(&e.key) || expr_has_unsafe_read(&e.value)),
+        Expr::MapAccess { column, keys } => {
+            expr_has_unsafe_read(column) || keys.iter().any(|k| expr_has_unsafe_read(&k.key))
+        }
+        Expr::JsonAccess { value, path } => {
+            expr_has_unsafe_read(value)
+                || path.path.iter().any(|elem| match elem {
+                    JsonPathElem::Dot { .. } => false,
+                    JsonPathElem::Bracket { key } => expr_has_unsafe_read(key),
+                })
+        }
+        Expr::Subscript { expr, subscript } => {
+            expr_has_unsafe_read(expr)
+                || match subscript.as_ref() {
+                    Subscript::Index { index } => expr_has_unsafe_read(index),
+                    Subscript::Slice {
+                        lower_bound,
+                        upper_bound,
+                        stride,
+                    } => {
+                        lower_bound.as_ref().is_some_and(expr_has_unsafe_read)
+                            || upper_bound.as_ref().is_some_and(expr_has_unsafe_read)
+                            || stride.as_ref().is_some_and(expr_has_unsafe_read)
+                    }
+                }
+        }
+        Expr::Interval(interval) => expr_has_unsafe_read(&interval.value),
+    }
+}
+
+fn parse_sql_dialect_str(dialect: &str) -> Option<SqlDialect> {
+    match dialect.trim().to_ascii_lowercase().as_str() {
+        "postgres" | "postgresql" | "pg" | "greenplum" | "gp" | "redshift" | "cockroachdb" => {
+            Some(SqlDialect::Postgres)
+        }
+        "mssql" | "sqlserver" | "sql_server" | "sql-server" | "tsql" => Some(SqlDialect::Mssql),
+        "mysql" | "mariadb" => Some(SqlDialect::Mysql),
+        "sqlite" | "sqlite3" => Some(SqlDialect::Sqlite),
+        _ => None,
+    }
+}
+
+fn schema_matches_allowed(schema: &str, allowed_schemas: &[String]) -> bool {
+    if schema.is_empty() {
+        return false;
+    }
+    let schema_lower = schema.to_ascii_lowercase();
+    allowed_schemas.iter().any(|raw| {
+        let pat = raw.trim().to_ascii_lowercase();
+        if pat.is_empty() {
+            return false;
+        }
+        if let Some(prefix) = pat.strip_suffix('*') {
+            !prefix.is_empty() && schema_lower.starts_with(prefix)
+        } else {
+            schema_lower == pat
+        }
+    })
+}
+
+fn is_mssql_local_temp_ident(ident: &str, sql_dialect: Option<SqlDialect>) -> bool {
+    matches!(sql_dialect, None | Some(SqlDialect::Mssql) | Some(SqlDialect::Generic))
+        && ident.starts_with('#')
+        && !ident.starts_with("##")
+        && ident.len() > 1
+}
+
+fn is_allowed_target_name(
+    name: &ObjectName,
+    allow_unqualified_temp: bool,
+    sql_dialect: Option<SqlDialect>,
+    allowed_schemas: &[String],
+) -> bool {
+    let parts = &name.0;
+    match parts.len() {
+        1 => {
+            let ident = &parts[0].value;
+            if allow_unqualified_temp && !ident.is_empty() {
+                return true;
+            }
+            is_mssql_local_temp_ident(ident, sql_dialect)
+        }
+        2 => {
+            let schema = &parts[0].value;
+            let table = &parts[1].value;
+            if schema.is_empty() || table.is_empty() {
+                return false;
+            }
+            if schema.eq_ignore_ascii_case("pg_temp")
+                && matches!(
+                    sql_dialect,
+                    None | Some(SqlDialect::Postgres) | Some(SqlDialect::Generic)
+                )
+            {
+                return true;
+            }
+            schema_matches_allowed(schema, allowed_schemas)
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when `sql` is permitted under `AccessMode::SandboxWrite`:
+/// - Clean reads (`"select"`) are always allowed.
+/// - Single-statement `CREATE TEMP/TEMPORARY TABLE|VIEW` (PG/GP) and `#temp`
+///   tables (MSSQL) are allowed.
+/// - `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `CREATE TABLE`, `CREATE VIEW`,
+///   `CREATE INDEX`, `DROP`, `ALTER`, `TRUNCATE`, and `SELECT ... INTO` are
+///   allowed ONLY if ALL mutated targets explicitly specify a schema matching
+///   `allowed_schemas` (supporting `prefix_*` wildcards, case-insensitive) or
+///   refer to `pg_temp` / local `#temp`.
+/// - Multi-statement payloads, parse failures, targets without explicit schemas,
+///   and statements calling `SIDE_EFFECT_FUNCTIONS` fail closed (`false`).
+pub fn is_allowed_sandbox_write(sql: &str, dialect: &str, allowed_schemas: &[String]) -> bool {
+    let sql_dialect = parse_sql_dialect_str(dialect);
+    if classify_query_kind_for_dialect(sql, sql_dialect) == "select" {
+        return true;
+    }
+    if has_multiple_statements(sql, sql_dialect) {
+        return false;
+    }
+    // Also reject quoted function calls (e.g. `"lo_export"(...)`) under every
+    // profile of the dialect.
+    if lex_profiles_for(sql_dialect)
+        .iter()
+        .any(|profile| has_quoted_function_call(sql, profile))
+    {
+        return false;
+    }
+    let Ok(stmts) = parse_statements_for_dialect(sql, sql_dialect, None) else {
+        return false;
+    };
+    if stmts.len() != 1 {
+        return false;
+    }
+    statement_allowed_in_sandbox(&stmts[0], sql_dialect, allowed_schemas)
+}
+
+fn assignments_have_unsafe_read(assignments: &[Assignment]) -> bool {
+    assignments
+        .iter()
+        .any(|a| expr_has_unsafe_read(&a.value))
+}
+
+fn extract_table_with_joins_targets(
+    twj: &TableWithJoins,
+    out: &mut Vec<ObjectName>,
+) -> Result<(), ()> {
+    match &twj.relation {
+        TableFactor::Table {
+            name, args: None, ..
+        } => out.push(name.clone()),
+        _ => return Err(()),
+    }
+    for join in &twj.joins {
+        match &join.relation {
+            TableFactor::Table {
+                name, args: None, ..
+            } => out.push(name.clone()),
+            _ => return Err(()),
+        }
+        match &join.join_operator {
+            JoinOperator::Inner(JoinConstraint::On(e))
+            | JoinOperator::LeftOuter(JoinConstraint::On(e))
+            | JoinOperator::RightOuter(JoinConstraint::On(e))
+            | JoinOperator::FullOuter(JoinConstraint::On(e))
+            | JoinOperator::Semi(JoinConstraint::On(e))
+            | JoinOperator::LeftSemi(JoinConstraint::On(e))
+            | JoinOperator::RightSemi(JoinConstraint::On(e))
+            | JoinOperator::Anti(JoinConstraint::On(e))
+            | JoinOperator::LeftAnti(JoinConstraint::On(e))
+            | JoinOperator::RightAnti(JoinConstraint::On(e)) => {
+                if expr_has_unsafe_read(e) {
+                    return Err(());
+                }
+            }
+            JoinOperator::AsOf {
+                match_condition,
+                constraint,
+            } => {
+                if expr_has_unsafe_read(match_condition) {
+                    return Err(());
+                }
+                if let JoinConstraint::On(e) = constraint {
+                    if expr_has_unsafe_read(e) {
+                        return Err(());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn merge_clauses_have_unsafe_read(clauses: &[MergeClause]) -> bool {
+    clauses.iter().any(|c| {
+        c.predicate.as_ref().is_some_and(expr_has_unsafe_read)
+            || match &c.action {
+                MergeAction::Insert(ins) => match &ins.kind {
+                    MergeInsertKind::Values(vals) => vals
+                        .rows
+                        .iter()
+                        .any(|r| r.iter().any(expr_has_unsafe_read)),
+                    MergeInsertKind::Row => false,
+                },
+                MergeAction::Update { assignments } => assignments_have_unsafe_read(assignments),
+                MergeAction::Delete => false,
+            }
+    })
+}
+
+fn statement_allowed_in_sandbox(
+    stmt: &Statement,
+    sql_dialect: Option<SqlDialect>,
+    allowed_schemas: &[String],
+) -> bool {
+    match stmt {
+        Statement::Insert(Insert {
+            table_name,
+            source,
+            partitioned,
+            on,
+            returning,
+            ..
+        }) => {
+            if !is_allowed_target_name(table_name, false, sql_dialect, allowed_schemas) {
+                return false;
+            }
+            if let Some(q) = source {
+                if classify_ast_query(q) != "select" {
+                    return false;
+                }
+            }
+            if partitioned
+                .as_ref()
+                .is_some_and(|p| p.iter().any(expr_has_unsafe_read))
+            {
+                return false;
+            }
+            if let Some(on_insert) = on {
+                match on_insert {
+                    OnInsert::DuplicateKeyUpdate(assigns) => {
+                        if assignments_have_unsafe_read(assigns) {
+                            return false;
+                        }
+                    }
+                    OnInsert::OnConflict(oc) => {
+                        if let sqlparser::ast::OnConflictAction::DoUpdate(du) = &oc.action {
+                            if assignments_have_unsafe_read(&du.assignments)
+                                || du.selection.as_ref().is_some_and(expr_has_unsafe_read)
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            if let Some(ret) = returning {
+                for item in ret {
+                    if let SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } =
+                        item
+                    {
+                        if expr_has_unsafe_read(e) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        }
+        Statement::Update {
+            table,
+            assignments,
+            from,
+            selection,
+            returning,
+            ..
+        } => {
+            let mut targets = Vec::new();
+            if extract_table_with_joins_targets(table, &mut targets).is_err() || targets.is_empty()
+            {
+                return false;
+            }
+            if !targets
+                .iter()
+                .all(|t| is_allowed_target_name(t, false, sql_dialect, allowed_schemas))
+            {
+                return false;
+            }
+            if assignments_have_unsafe_read(assignments)
+                || from.as_ref().is_some_and(table_with_joins_has_unsafe_read)
+                || selection.as_ref().is_some_and(expr_has_unsafe_read)
+            {
+                return false;
+            }
+            if let Some(ret) = returning {
+                for item in ret {
+                    if let SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } =
+                        item
+                    {
+                        if expr_has_unsafe_read(e) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        }
+        Statement::Delete(Delete {
+            tables,
+            from,
+            using,
+            selection,
+            returning,
+            order_by,
+            limit,
+        }) => {
+            let from_vec = match from {
+                FromTable::WithFromKeyword(v) | FromTable::WithoutKeyword(v) => v,
+            };
+            if from_vec.is_empty() {
+                return false;
+            }
+            if !tables.is_empty() {
+                if !tables
+                    .iter()
+                    .all(|t| is_allowed_target_name(t, false, sql_dialect, allowed_schemas))
+                {
+                    return false;
+                }
+                if from_vec.iter().any(table_with_joins_has_unsafe_read) {
+                    return false;
+                }
+            } else {
+                let mut targets = Vec::new();
+                for twj in from_vec {
+                    if extract_table_with_joins_targets(twj, &mut targets).is_err() {
+                        return false;
+                    }
+                }
+                if targets.is_empty()
+                    || !targets
+                        .iter()
+                        .all(|t| is_allowed_target_name(t, false, sql_dialect, allowed_schemas))
+                {
+                    return false;
+                }
+            }
+            if using
+                .as_ref()
+                .is_some_and(|u| u.iter().any(table_with_joins_has_unsafe_read))
+                || selection.as_ref().is_some_and(expr_has_unsafe_read)
+                || order_by.iter().any(|o| expr_has_unsafe_read(&o.expr))
+                || limit.as_ref().is_some_and(expr_has_unsafe_read)
+            {
+                return false;
+            }
+            if let Some(ret) = returning {
+                for item in ret {
+                    if let SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } =
+                        item
+                    {
+                        if expr_has_unsafe_read(e) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        }
+        Statement::Merge {
+            table,
+            source,
+            on,
+            clauses,
+            ..
+        } => {
+            let TableFactor::Table {
+                name, args: None, ..
+            } = table
+            else {
+                return false;
+            };
+            is_allowed_target_name(name, false, sql_dialect, allowed_schemas)
+                && !table_factor_has_unsafe_read(source)
+                && !expr_has_unsafe_read(on)
+                && !merge_clauses_have_unsafe_read(clauses)
+        }
+        Statement::CreateTable(CreateTable {
+            temporary,
+            name,
+            query,
+            ..
+        }) => {
+            if !is_allowed_target_name(name, *temporary, sql_dialect, allowed_schemas) {
+                return false;
+            }
+            if let Some(q) = query {
+                if classify_ast_query(q) != "select" {
+                    return false;
+                }
+            }
+            true
+        }
+        Statement::CreateView {
+            name,
+            query,
+            temporary,
+            to,
+            ..
+        } => {
+            if !is_allowed_target_name(name, *temporary, sql_dialect, allowed_schemas) {
+                return false;
+            }
+            if let Some(to_name) = to {
+                if !is_allowed_target_name(to_name, *temporary, sql_dialect, allowed_schemas) {
+                    return false;
+                }
+            }
+            classify_ast_query(query) == "select"
+        }
+        Statement::CreateIndex(ci) => {
+            if !is_allowed_target_name(&ci.table_name, false, sql_dialect, allowed_schemas) {
+                return false;
+            }
+            if let Some(idx_name) = &ci.name {
+                if idx_name.0.len() > 1
+                    && !is_allowed_target_name(idx_name, false, sql_dialect, allowed_schemas)
+                {
+                    return false;
+                }
+            }
+            !ci.with.iter().any(expr_has_unsafe_read)
+                && !ci.predicate.as_ref().is_some_and(expr_has_unsafe_read)
+        }
+        Statement::Drop {
+            object_type,
+            names,
+            temporary,
+            ..
+        } => {
+            matches!(
+                object_type,
+                ObjectType::Table | ObjectType::View | ObjectType::Index | ObjectType::Sequence
+            ) && !names.is_empty()
+                && names
+                    .iter()
+                    .all(|n| is_allowed_target_name(n, *temporary, sql_dialect, allowed_schemas))
+        }
+        Statement::AlterTable {
+            name, operations, ..
+        } => {
+            if !is_allowed_target_name(name, false, sql_dialect, allowed_schemas) {
+                return false;
+            }
+            operations.iter().all(|op| match op {
+                AlterTableOperation::RenameTable { table_name } => {
+                    if table_name.0.len() > 1 || matches!(sql_dialect, Some(SqlDialect::Mysql)) {
+                        is_allowed_target_name(table_name, false, sql_dialect, allowed_schemas)
+                    } else {
+                        true
+                    }
+                }
+                AlterTableOperation::SwapWith { table_name } => {
+                    is_allowed_target_name(table_name, false, sql_dialect, allowed_schemas)
+                }
+                _ => true,
+            })
+        }
+        Statement::AlterView { name, query, .. } => {
+            is_allowed_target_name(name, false, sql_dialect, allowed_schemas)
+                && classify_ast_query(query) == "select"
+        }
+        Statement::Truncate { table_names, .. } => {
+            !table_names.is_empty()
+                && table_names
+                    .iter()
+                    .all(|t| is_allowed_target_name(&t.name, false, sql_dialect, allowed_schemas))
+        }
+        Statement::Query(query) => {
+            if !query.locks.is_empty() {
+                return false;
+            }
+            if let Some(with) = &query.with {
+                if with
+                    .cte_tables
+                    .iter()
+                    .any(|cte| classify_ast_query(&cte.query) != "select")
+                {
+                    return false;
+                }
+            }
+            match query.body.as_ref() {
+                SetExpr::Insert(inner) | SetExpr::Update(inner) => {
+                    statement_allowed_in_sandbox(inner, sql_dialect, allowed_schemas)
+                }
+                SetExpr::Select(select) => {
+                    let Some(into) = &select.into else {
+                        return false;
+                    };
+                    is_allowed_target_name(&into.name, into.temporary, sql_dialect, allowed_schemas)
+                        && !select_has_unsafe_read(select)
+                        && !query
+                            .order_by
+                            .as_ref()
+                            .is_some_and(|o| o.exprs.iter().any(|e| expr_has_unsafe_read(&e.expr)))
+                        && !query.limit.as_ref().is_some_and(expr_has_unsafe_read)
+                }
+                _ => false,
+            }
+        }
+        Statement::Explain {
+            analyze,
+            options,
+            statement,
+            ..
+        } => {
+            if is_explain_analyze(*analyze, options) {
+                statement_allowed_in_sandbox(statement, sql_dialect, allowed_schemas)
+            } else {
+                true
+            }
+        }
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------

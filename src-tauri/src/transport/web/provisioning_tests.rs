@@ -41,13 +41,14 @@ async fn machine_crud_retries_secrets_and_browser_separation() {
     crate::drivers::registry::register_driver(crate::drivers::mysql::MysqlDriver::new()).await;
     let temp = tempfile::tempdir().unwrap();
     std::fs::write(temp.path().join("index.html"), "app").unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
     let runtime = RuntimeContext::new(
         Arc::new(FixedRuntimePaths::new(
             temp.path().into(),
             temp.path().into(),
         )),
         Arc::new(crate::runtime::events::NoopRuntimeEvents),
-        Arc::new(MemorySecrets::default()),
+        secrets.clone(),
     );
     let connections_path = runtime.paths.connections_file();
     let application = Arc::new(RuntimeApplicationApi::new(
@@ -172,7 +173,12 @@ async fn machine_crud_retries_secrets_and_browser_separation() {
             .iter()
             .find(|c| c.id == first["id"].as_str().unwrap())
             .unwrap();
-        assert_eq!(saved.params.password.as_deref(), Some("first-credential"));
+        assert_eq!(saved.params.save_in_keychain, Some(true));
+        assert!(saved.params.password.is_none());
+        assert_eq!(
+            secrets.get(&format!("{}:db", saved.id)).unwrap().as_deref(),
+            Some("first-credential")
+        );
         assert_eq!(saved.plugin_secret_keys, vec!["token"]);
         assert!(!saved.params.extra.contains_key("token"));
         body["params"]["password"] = json!("rotated-credential");
@@ -264,13 +270,14 @@ async fn provisioning_validation_and_body_limits_preserve_error_statuses() {
 
     crate::drivers::registry::register_driver(crate::drivers::mysql::MysqlDriver::new()).await;
     let temp = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
     let runtime = RuntimeContext::new(
         Arc::new(FixedRuntimePaths::new(
             temp.path().into(),
             temp.path().into(),
         )),
         Arc::new(crate::runtime::events::NoopRuntimeEvents),
-        Arc::new(MemorySecrets::default()),
+        secrets.clone(),
     );
     let path = runtime.paths.connections_file();
     let application = Arc::new(RuntimeApplicationApi::new(
@@ -388,13 +395,14 @@ async fn provisioning_delete_waits_for_in_flight_saved_connection_open() {
 
     crate::drivers::registry::register_driver(crate::drivers::mysql::MysqlDriver::new()).await;
     let temp = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
     let runtime = RuntimeContext::new(
         Arc::new(FixedRuntimePaths::new(
             temp.path().into(),
             temp.path().into(),
         )),
         Arc::new(crate::runtime::events::NoopRuntimeEvents),
-        Arc::new(MemorySecrets::default()),
+        secrets.clone(),
     );
     let application = Arc::new(RuntimeApplicationApi::new(runtime, Arc::default()));
     // Accept the PostgreSQL connection but hold the handshake. The accept is a
@@ -476,13 +484,14 @@ async fn provisioned_mysql_and_postgres_reach_real_databases() {
     };
     crate::drivers::registry::register_driver(crate::drivers::mysql::MysqlDriver::new()).await;
     let temp = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
     let runtime = RuntimeContext::new(
         Arc::new(FixedRuntimePaths::new(
             temp.path().into(),
             temp.path().into(),
         )),
         Arc::new(crate::runtime::events::NoopRuntimeEvents),
-        Arc::new(MemorySecrets::default()),
+        secrets.clone(),
     );
     let application = RuntimeApplicationApi::new(runtime, Arc::new(ApplicationState::default()));
     for (driver, port, user) in [("mysql", 23306, "root")] {

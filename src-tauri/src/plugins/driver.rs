@@ -212,6 +212,36 @@ enum PluginCommand {
     Cancel(u64),
 }
 
+/// Open `<app_data_dir>/logs/plugin-<plugin_id>.log` in append mode for the
+/// child plugin's stderr, preventing Windows 4 KB pipe-buffer deadlocks when
+/// running headless or under `--mcp`. Falls back to `Stdio::null()` if the
+/// directory or file cannot be created.
+fn plugin_stderr_stdio(plugin_id: &str) -> std::process::Stdio {
+    let logs_dir = crate::paths::get_app_data_dir().join("logs");
+    if std::fs::create_dir_all(&logs_dir).is_err() {
+        return std::process::Stdio::null();
+    }
+    let safe_id: String = plugin_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let log_path = logs_dir.join(format!("plugin-{safe_id}.log"));
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
+        Ok(file) => std::process::Stdio::from(file),
+        Err(_) => std::process::Stdio::null(),
+    }
+}
+
 pub struct PluginProcess {
     /// Plugin id used to resolve the configured call timeout.
     plugin_id: String,
@@ -252,7 +282,7 @@ impl PluginProcess {
         let child = cmd
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit())
+            .stderr(plugin_stderr_stdio(&plugin_id))
             // Kill the child if its owning task is dropped without a clean
             // shutdown — e.g. when the `--mcp` subprocess exits on stdin EOF
             // and the Tokio runtime is torn down. Without this, the management
@@ -1339,10 +1369,6 @@ impl DatabaseDriver for RpcDriver {
             return self.execute_query(params, query, limit, page, schema).await;
         }
         if !self.manifest.capabilities.read_only_queries {
-            // Preserve legacy MCP behaviour when no connection policy was set.
-            if !params.read_only {
-                return self.execute_query(params, query, limit, page, schema).await;
-            }
             return Err("This plugin does not support protected read-only queries".into());
         }
         let result = self
@@ -2947,6 +2973,8 @@ mod tests {
         ConnectionParams {
             driver: "test-plugin".to_string(),
             read_only: false,
+            access_mode: None,
+            allowed_write_schemas: Vec::new(),
             mcp_approval_mode: None,
             host: Some("localhost".to_string()),
             port: Some(1234),
@@ -4517,6 +4545,25 @@ mod tests {
             .get_tables(&params, None)
             .await
             .expect("get_tables must fall back to the postgres maintenance db");
+    }
+
+    #[tokio::test]
+    async fn execute_read_only_query_fails_closed_when_plugin_lacks_capability_even_if_params_read_only_false() {
+        let mut driver = test_driver(|_| panic!("unprotected execute_query fallback must never be called"));
+        driver.manifest.capabilities.readonly = false;
+        driver.manifest.capabilities.read_only_queries = false;
+
+        let mut params = test_connection_params();
+        params.read_only = false;
+
+        let err = driver
+            .execute_read_only_query(&params, "SELECT 1", None, 1, None)
+            .await
+            .expect_err("plugins without read_only_queries must fail closed");
+        assert_eq!(
+            err,
+            "This plugin does not support protected read-only queries"
+        );
     }
 }
 

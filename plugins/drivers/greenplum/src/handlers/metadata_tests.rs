@@ -7,7 +7,12 @@
 //! (`.rules/rust.md` #4/#5) — loaded via
 //! `#[cfg(test)] #[path = "metadata_tests.rs"] mod metadata_tests;`.
 
-use super::{build_table_ddl, column_default_value, routine_query_for_version};
+use super::{
+    build_table_ddl, build_table_ddl_with_distribution, column_default_value, extract_view_name,
+    fetch_all_columns_sql, fetch_materialized_view_columns_sql, fetch_table_columns_sql,
+    fetch_view_columns_sql, foreign_keys_sql, is_generated_expr, parse_distribution_policy,
+    routine_query_for_version, DistributionPolicy,
+};
 use serde_json::{json, Map, Value};
 
 #[test]
@@ -346,4 +351,146 @@ fn column_default_value_drops_empty_defaults() {
         None,
         "no default at all -> None"
     );
+}
+
+// --- Greenplum 6 (PG 9.4) & Greenplum 7 (PG 12) catalog version gating ---
+
+#[test]
+fn is_generated_expr_gates_attidentity_and_attgenerated_by_pg_version() {
+    // GP 6 / PG 9.4 (< 100000): neither attidentity nor attgenerated exists
+    assert_eq!(is_generated_expr(90_426), "false");
+    // PG 10 / 11 (100000..120000): attidentity exists, attgenerated does not
+    assert_eq!(is_generated_expr(100_000), "a.attidentity = 'a'");
+    assert_eq!(is_generated_expr(110_005), "a.attidentity = 'a'");
+    // GP 7 / PG 12+ (>= 120000): both exist
+    assert_eq!(
+        is_generated_expr(120_012),
+        "a.attgenerated <> '' OR a.attidentity = 'a'"
+    );
+    assert_eq!(
+        is_generated_expr(160_000),
+        "a.attgenerated <> '' OR a.attidentity = 'a'"
+    );
+}
+
+#[test]
+fn column_queries_omit_attgenerated_and_attidentity_on_gp6_pg94() {
+    for sql in [
+        fetch_table_columns_sql(90_426),
+        fetch_materialized_view_columns_sql(90_426),
+        fetch_view_columns_sql(90_426),
+        fetch_all_columns_sql(90_426),
+    ] {
+        assert!(!sql.contains("attgenerated"), "GP6 SQL leaked attgenerated: {sql}");
+        assert!(!sql.contains("attidentity"), "GP6 SQL leaked attidentity: {sql}");
+        assert!(sql.contains("is_generated"), "{sql}");
+    }
+
+    for sql in [
+        fetch_table_columns_sql(120_012),
+        fetch_materialized_view_columns_sql(120_012),
+        fetch_view_columns_sql(120_012),
+        fetch_all_columns_sql(120_012),
+    ] {
+        assert!(sql.contains("attgenerated"), "GP7 SQL missing attgenerated: {sql}");
+        assert!(sql.contains("attidentity"), "GP7 SQL missing attidentity: {sql}");
+    }
+}
+
+#[test]
+fn foreign_keys_sql_gates_conparentid_to_pg11_plus() {
+    for single_table in [true, false] {
+        let gp6_sql = foreign_keys_sql(90_426, single_table);
+        assert!(!gp6_sql.contains("conparentid"), "{gp6_sql}");
+
+        let pg10_sql = foreign_keys_sql(109_999, single_table);
+        assert!(!pg10_sql.contains("conparentid"), "{pg10_sql}");
+
+        let pg11_sql = foreign_keys_sql(110_000, single_table);
+        assert!(pg11_sql.contains("con.conparentid = 0"), "{pg11_sql}");
+
+        let gp7_sql = foreign_keys_sql(120_012, single_table);
+        assert!(gp7_sql.contains("con.conparentid = 0"), "{gp7_sql}");
+    }
+}
+
+// --- Greenplum DISTRIBUTED BY / RANDOMLY / REPLICATED DDL ---
+
+#[test]
+fn parse_distribution_policy_handles_distributed_by_randomly_and_replicated() {
+    assert_eq!(
+        parse_distribution_policy("p", vec!["tenant_id".into(), "id".into()]),
+        Some(DistributionPolicy::DistributedBy(vec![
+            "tenant_id".into(),
+            "id".into()
+        ]))
+    );
+    assert_eq!(
+        parse_distribution_policy("p", vec![]),
+        Some(DistributionPolicy::Randomly)
+    );
+    assert_eq!(
+        parse_distribution_policy("r", vec![]),
+        Some(DistributionPolicy::Replicated)
+    );
+    assert_eq!(parse_distribution_policy("", vec![]), None);
+}
+
+#[test]
+fn build_table_ddl_with_distribution_formats_greenplum_clauses() {
+    let columns = vec![
+        column("tenant_id", "integer", false, true),
+        column("we\"ird", "text", true, false),
+    ];
+
+    let distributed_by = build_table_ddl_with_distribution(
+        "analytics",
+        "events",
+        &columns,
+        Some(&DistributionPolicy::DistributedBy(vec![
+            "tenant_id".into(),
+            "we\"ird".into(),
+        ])),
+    )
+    .unwrap();
+    assert_eq!(
+        distributed_by,
+        "CREATE TABLE \"analytics\".\"events\" (\n  \
+         \"tenant_id\" integer NOT NULL,\n  \
+         \"we\"\"ird\" text,\n  \
+         PRIMARY KEY (\"tenant_id\")\n\
+         ) DISTRIBUTED BY (\"tenant_id\", \"we\"\"ird\");"
+    );
+
+    let randomly = build_table_ddl_with_distribution(
+        "analytics",
+        "events",
+        &columns,
+        Some(&DistributionPolicy::Randomly),
+    )
+    .unwrap();
+    assert!(randomly.ends_with(") DISTRIBUTED RANDOMLY;"), "{randomly}");
+
+    let replicated = build_table_ddl_with_distribution(
+        "analytics",
+        "events",
+        &columns,
+        Some(&DistributionPolicy::Replicated),
+    )
+    .unwrap();
+    assert!(
+        replicated.ends_with(") DISTRIBUTED REPLICATED;"),
+        "{replicated}"
+    );
+}
+
+#[test]
+fn extract_view_name_accepts_both_view_and_view_name() {
+    assert_eq!(extract_view_name(&json!({"view_name": "v1"})), "v1");
+    assert_eq!(extract_view_name(&json!({"view": "v2"})), "v2");
+    assert_eq!(
+        extract_view_name(&json!({"view_name": "", "view": "v3"})),
+        "v3"
+    );
+    assert_eq!(extract_view_name(&json!({})), "");
 }

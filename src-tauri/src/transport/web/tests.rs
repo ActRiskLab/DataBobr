@@ -2717,7 +2717,7 @@ async fn executes_representative_commands_over_versioned_rpc() {
                 "username": "browser-user",
                 "password": "browser-secret",
                 "database": "browser-db",
-                "save_in_keychain": false
+                "save_in_keychain": true
             },
             "environment": "development"
         }))
@@ -2811,7 +2811,7 @@ async fn executes_representative_commands_over_versioned_rpc() {
                 "user": "browser-user",
                 "auth_type": "password",
                 "password": "write-only-secret",
-                "save_in_keychain": false
+                "save_in_keychain": true
             }
         }))
         .send()

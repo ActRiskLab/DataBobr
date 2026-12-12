@@ -128,8 +128,15 @@ impl ManagedServer {
             ],
             ..Default::default()
         };
-        crate::persistence::save_connections_file(&runtime.paths.connections_file(), &file)
-            .unwrap();
+        // Seed pre-existing legacy fixture directly on disk without going through the fail-closed saver.
+        if let Some(parent) = runtime.paths.connections_file().parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(
+            &runtime.paths.connections_file(),
+            serde_json::to_string_pretty(&file).unwrap(),
+        )
+        .unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -434,7 +441,15 @@ fn runtime_with_connection(root: &std::path::Path, password: &str) -> Arc<dyn Ap
         connections: vec![saved_connection("short-1", params, true)],
         ..Default::default()
     };
-    crate::persistence::save_connections_file(&runtime.paths.connections_file(), &file).unwrap();
+    // Seed pre-existing legacy fixture directly on disk without going through the fail-closed saver.
+    if let Some(parent) = runtime.paths.connections_file().parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(
+        &runtime.paths.connections_file(),
+        serde_json::to_string_pretty(&file).unwrap(),
+    )
+    .unwrap();
     Arc::new(RuntimeApplicationApi::new(
         runtime,
         Arc::new(ApplicationState::default()),
@@ -516,7 +531,15 @@ fn runtime_with_credential_profile(
         }],
         ..ConnectionsFile::default()
     };
-    crate::persistence::save_connections_file(&runtime.paths.connections_file(), &file).unwrap();
+    // Seed pre-existing legacy fixture directly on disk without going through the fail-closed saver.
+    if let Some(parent) = runtime.paths.connections_file().parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(
+        &runtime.paths.connections_file(),
+        serde_json::to_string_pretty(&file).unwrap(),
+    )
+    .unwrap();
     Arc::new(RuntimeApplicationApi::new(
         runtime,
         Arc::new(ApplicationState::default()),

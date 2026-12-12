@@ -256,6 +256,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "databobr-greenplum-plugin"
+version = "1.0.0-rc.17"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "deadpool-postgres",
+ "infer",
+ "log",
+ "rust_decimal",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-postgres",
+ "tokio-postgres-rustls",
+ "uuid",
+]
+
+[[package]]
 name = "deadpool"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -748,27 +769,6 @@ dependencies = [
  "postgres-protocol",
  "serde_core",
  "serde_json",
- "uuid",
-]
-
-[[package]]
-name = "postgresql-plugin"
-version = "1.0.0-rc.17"
-dependencies = [
- "async-trait",
- "base64 0.23.1",
- "deadpool-postgres",
- "infer",
- "log",
- "rust_decimal",
- "rustls",
- "rustls-platform-verifier",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "tokio-postgres",
- "tokio-postgres-rustls",
  "uuid",
 ]
 

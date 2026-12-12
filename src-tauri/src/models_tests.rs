@@ -1,8 +1,9 @@
 #[cfg(test)]
 mod tests {
     use crate::models::{
-        single_db_before_multi_transition, ConnectionParams, ConnectionsFile, CredentialProfile,
-        DatabaseSelection, ExportPayload, SavedConnection, TableColumn, TableInfo,
+        single_db_before_multi_transition, AccessMode, ConnectionParams, ConnectionsFile,
+        CredentialProfile, DatabaseSelection, ExportPayload, SavedConnection, TableColumn,
+        TableInfo,
     };
 
     #[test]
@@ -490,5 +491,105 @@ mod tests {
         let payload: ExportPayload =
             serde_json::from_str(stored).expect("legacy export payload deserializes");
         assert!(payload.credential_profiles.is_empty());
+    }
+
+    #[test]
+    fn access_mode_serializes_as_snake_case_and_round_trips() {
+        let cases = [
+            (AccessMode::ReadOnly, "\"read_only\""),
+            (AccessMode::SandboxWrite, "\"sandbox_write\""),
+            (AccessMode::ApproveForMe, "\"approve_for_me\""),
+            (AccessMode::FullAccess, "\"full_access\""),
+        ];
+        for (mode, expected_json) in cases {
+            let serialized = serde_json::to_string(&mode).expect("serialize AccessMode");
+            assert_eq!(serialized, expected_json);
+            let deserialized: AccessMode =
+                serde_json::from_str(&serialized).expect("deserialize AccessMode");
+            assert_eq!(deserialized, mode);
+        }
+    }
+
+    #[test]
+    fn connection_params_without_access_mode_round_trip_unchanged() {
+        let stored = r#"{
+            "driver": "postgres",
+            "host": "localhost",
+            "database": "app"
+        }"#;
+        let params: ConnectionParams =
+            serde_json::from_str(stored).expect("legacy params deserialize");
+        assert_eq!(params.access_mode, None);
+        assert!(params.allowed_write_schemas.is_empty());
+
+        let json = serde_json::to_string(&params).expect("serialize params");
+        assert!(!json.contains("access_mode"));
+        assert!(!json.contains("allowed_write_schemas"));
+    }
+
+    #[test]
+    fn connection_params_round_trip_access_mode_and_allowed_write_schemas() {
+        let params = ConnectionParams {
+            driver: "postgres".to_string(),
+            database: DatabaseSelection::Single("app".to_string()),
+            access_mode: Some(AccessMode::SandboxWrite),
+            allowed_write_schemas: vec!["sandbox_*".to_string(), "scratch".to_string()],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&params).expect("serialize params");
+        assert!(json.contains("\"access_mode\":\"sandbox_write\""));
+        assert!(json.contains("\"allowed_write_schemas\""));
+
+        let restored: ConnectionParams = serde_json::from_str(&json).expect("deserialize params");
+        assert_eq!(restored.access_mode, Some(AccessMode::SandboxWrite));
+        assert_eq!(
+            restored.allowed_write_schemas,
+            vec!["sandbox_*".to_string(), "scratch".to_string()]
+        );
+
+        let camel: ConnectionParams = serde_json::from_str(
+            r#"{
+                "driver": "postgres",
+                "database": "app",
+                "accessMode": "approve_for_me",
+                "allowedWriteSchemas": ["dev_*"]
+            }"#,
+        )
+        .expect("camelCase aliases deserialize");
+        assert_eq!(camel.access_mode, Some(AccessMode::ApproveForMe));
+        assert_eq!(camel.allowed_write_schemas, vec!["dev_*".to_string()]);
+    }
+
+    #[test]
+    fn connection_params_effective_access_mode_honors_read_only_backward_compat() {
+        let read_only_wins = ConnectionParams {
+            read_only: true,
+            access_mode: Some(AccessMode::FullAccess),
+            ..Default::default()
+        };
+        assert_eq!(
+            read_only_wins.effective_access_mode(AccessMode::FullAccess),
+            AccessMode::ReadOnly
+        );
+
+        let explicit_override = ConnectionParams {
+            read_only: false,
+            access_mode: Some(AccessMode::SandboxWrite),
+            ..Default::default()
+        };
+        assert_eq!(
+            explicit_override.effective_access_mode(AccessMode::ReadOnly),
+            AccessMode::SandboxWrite
+        );
+
+        let inherits_default = ConnectionParams {
+            read_only: false,
+            access_mode: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            inherits_default.effective_access_mode(AccessMode::ApproveForMe),
+            AccessMode::ApproveForMe
+        );
     }
 }

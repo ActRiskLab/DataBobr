@@ -40,6 +40,10 @@ pub struct ConnectionParams {
     /// on the pooler side for non-builtin column types — see #157,
     /// tabularis#1097). `None` for direct connections — no behavior change.
     pub pooler_mode: Option<String>,
+    /// Optional per-query timeout in seconds (`query_timeout_secs` or
+    /// `queryTimeoutSecs`). When `Some(> 0)`, query handlers execute
+    /// `SET LOCAL statement_timeout = '<ms>'`.
+    pub query_timeout_secs: Option<u64>,
     /// The connection's **Read-only mode** (a saved per-connection policy).
     /// The host forwards it to every call. While it is on, the plugin makes
     /// each new session read-only at the database level (except behind a
@@ -62,6 +66,13 @@ impl ConnectionParams {
             .and_then(|o| o.get("port"))
             .and_then(Value::as_u64)
             .and_then(|p| u16::try_from(p).ok());
+        let query_timeout_secs = obj
+            .and_then(|o| {
+                o.get("query_timeout_secs")
+                    .or_else(|| o.get("queryTimeoutSecs"))
+            })
+            .and_then(Value::as_u64)
+            .filter(|&secs| secs > 0);
 
         Self {
             driver: get_str("driver"),
@@ -78,6 +89,7 @@ impl ConnectionParams {
             startup_script: get_str("startup_script"),
             unix_socket_path: get_str("unix_socket_path"),
             pooler_mode: get_str("pooler_mode"),
+            query_timeout_secs,
             read_only: obj
                 .and_then(|o| o.get("read_only"))
                 .and_then(Value::as_bool)
@@ -131,6 +143,31 @@ impl ConnectionParams {
 /// Tabularis wraps connection params in `params.params`.
 pub fn inner_params(value: &Value) -> &Value {
     value.get("params").unwrap_or(value)
+}
+
+/// Resolve the effective query timeout in seconds from top-level RPC `params`
+/// (`query_timeout_secs` or `queryTimeoutSecs`) with fallback to `conn_params`.
+/// Zero disables the timeout (`None`).
+pub fn effective_query_timeout_secs(
+    params: &Value,
+    conn_params: &ConnectionParams,
+) -> Option<u64> {
+    if let Some(secs) = params
+        .get("query_timeout_secs")
+        .or_else(|| params.get("queryTimeoutSecs"))
+        .and_then(Value::as_u64)
+    {
+        return (secs > 0).then_some(secs);
+    }
+    conn_params.query_timeout_secs.filter(|&secs| secs > 0)
+}
+
+/// Format `SET LOCAL statement_timeout = '<ms>'` when a positive timeout is
+/// configured. Caps milliseconds at `i32::MAX` (PostgreSQL/Greenplum max).
+pub fn statement_timeout_sql(timeout_secs: Option<u64>) -> Option<String> {
+    let secs = timeout_secs.filter(|&s| s > 0)?;
+    let ms = secs.saturating_mul(1000).min(i32::MAX as u64);
+    Some(format!("SET LOCAL statement_timeout = '{ms}'"))
 }
 
 /// Mirrors `crate::models::ColumnDefinition` on the host — a single column's

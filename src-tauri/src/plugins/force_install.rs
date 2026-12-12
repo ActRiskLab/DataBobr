@@ -200,9 +200,19 @@ pub(crate) fn auto_install_disabled_by(value: Option<&str>) -> bool {
     })
 }
 
-/// True when the operator has turned headless auto-install off.
+/// True when DataBobr is running in air-gapped offline mode or the operator
+/// has turned headless auto-install off.
+pub(crate) fn is_auto_install_disabled(offline_mode: bool, opt_out_env: Option<&str>) -> bool {
+    offline_mode || auto_install_disabled_by(opt_out_env)
+}
+
+/// True when the operator has turned headless auto-install off or DataBobr
+/// is running in air-gapped offline mode.
 pub(crate) fn auto_install_disabled() -> bool {
-    auto_install_disabled_by(std::env::var(DISABLE_AUTO_INSTALL_ENV).ok().as_deref())
+    is_auto_install_disabled(
+        registry::is_offline_mode(),
+        std::env::var(DISABLE_AUTO_INSTALL_ENV).ok().as_deref(),
+    )
 }
 
 /// Install (and activate) the replacement plugin for every [`MIGRATABLE_DRIVERS`]
@@ -213,6 +223,10 @@ pub(crate) fn auto_install_disabled() -> bool {
 /// network, registry down) heals on the next one, and an air-gapped host simply
 /// keeps logging that the plugin is missing.
 pub async fn ensure_replacement_plugins(runtime: &RuntimeContext) {
+    if registry::is_offline_mode() {
+        log::debug!("{LOG_PREFIX} offline mode active; skipping replacement plugin auto-install");
+        return;
+    }
     let drivers: Vec<String> =
         match crate::persistence::load_connections(&runtime.paths.connections_file()) {
             Ok(connections) => connections
@@ -278,6 +292,10 @@ pub async fn migrate_ready_connections(runtime: &RuntimeContext) -> bool {
 /// Tabularis. Every failure path logs and returns,
 /// so a caller never has to handle one.
 pub async fn ensure_plugin_installed(runtime: &RuntimeContext, plugin_id: &str) {
+    if registry::is_offline_mode() {
+        log::debug!("{LOG_PREFIX} offline mode active; skipping install of {plugin_id}");
+        return;
+    }
     if installed_plugin_is_current(&runtime.paths.plugins_dir(), plugin_id) {
         return;
     }
@@ -370,4 +388,18 @@ async fn plugin_compatible_with_this_app(runtime: &RuntimeContext, plugin_id: &s
         return true;
     };
     is_version_compatible(min, env!("CARGO_PKG_VERSION"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_mode_disables_auto_install_even_without_opt_out_env() {
+        assert!(is_auto_install_disabled(true, None));
+        assert!(is_auto_install_disabled(true, Some("0")));
+        assert!(is_auto_install_disabled(true, Some("false")));
+        assert!(!is_auto_install_disabled(false, None));
+        assert!(is_auto_install_disabled(false, Some("1")));
+    }
 }

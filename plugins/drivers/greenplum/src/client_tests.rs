@@ -39,6 +39,7 @@ fn params(host: &str, port: u16, db: &str, user: &str) -> ConnectionParams {
         startup_script: None,
         unix_socket_path: None,
         pooler_mode: None,
+        query_timeout_secs: None,
         read_only: false,
     }
 }
@@ -810,6 +811,7 @@ fn params_with_ssl(ssl_mode: &str) -> ConnectionParams {
         startup_script: None,
         unix_socket_path: None,
         pooler_mode: None,
+        query_timeout_secs: None,
         read_only: false,
     }
 }
@@ -1914,4 +1916,42 @@ fn a_read_only_socket_connection_sends_no_startup_option() {
     p.unix_socket_path = Some("/var/run/postgresql/.s.PGSQL.5432".into());
     let config = super::build_socket_pg_config(&p, "/var/run/postgresql/.s.PGSQL.5432");
     assert_eq!(config.get_options(), None);
+}
+
+#[test]
+fn parse_server_info_detects_greenplum_from_version_or_catalog() {
+    use super::{parse_server_info, ServerInfo};
+
+    let gp6 = parse_server_info(
+        90_426,
+        "PostgreSQL 9.4.26 (Greenplum Database 6.27.1 build dev) on x86_64",
+        true,
+    );
+    assert_eq!(
+        gp6,
+        ServerInfo {
+            server_version_num: 90_426,
+            is_greenplum: true,
+        }
+    );
+
+    let gp7_by_version_only = parse_server_info(
+        120_012,
+        "PostgreSQL 12.12 (Greenplum Database 7.1.0)",
+        false,
+    );
+    assert!(gp7_by_version_only.is_greenplum);
+    assert_eq!(gp7_by_version_only.server_version_num, 120_012);
+
+    let gp_by_catalog_only = parse_server_info(120_012, "PostgreSQL 12.12", true);
+    assert!(gp_by_catalog_only.is_greenplum);
+
+    let pg16 = parse_server_info(160_004, "PostgreSQL 16.4 on x86_64-pc-linux-gnu", false);
+    assert_eq!(
+        pg16,
+        ServerInfo {
+            server_version_num: 160_004,
+            is_greenplum: false,
+        }
+    );
 }

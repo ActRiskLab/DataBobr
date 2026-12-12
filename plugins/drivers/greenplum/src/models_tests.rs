@@ -194,3 +194,46 @@ fn a_read_only_connection_never_runs_its_startup_script() {
     let params = params_from(json!({"read_only": true, "startup_script": "SET x = 1"}));
     assert_eq!(params.startup_script_to_run(), None);
 }
+
+#[test]
+fn query_timeout_secs_parses_snake_and_camel_case() {
+    use crate::models::{effective_query_timeout_secs, statement_timeout_sql};
+
+    let p1 = params_from(json!({"query_timeout_secs": 15}));
+    assert_eq!(p1.query_timeout_secs, Some(15));
+    assert_eq!(
+        statement_timeout_sql(p1.query_timeout_secs),
+        Some("SET LOCAL statement_timeout = '15000'".to_string())
+    );
+
+    let p2 = params_from(json!({"queryTimeoutSecs": 30}));
+    assert_eq!(p2.query_timeout_secs, Some(30));
+    assert_eq!(
+        statement_timeout_sql(p2.query_timeout_secs),
+        Some("SET LOCAL statement_timeout = '30000'".to_string())
+    );
+
+    // Zero or absent disables statement_timeout.
+    assert_eq!(params_from(json!({"query_timeout_secs": 0})).query_timeout_secs, None);
+    assert_eq!(statement_timeout_sql(None), None);
+    assert_eq!(statement_timeout_sql(Some(0)), None);
+
+    // Top-level RPC params override inner ConnectionParams, including 0 to disable.
+    let inner = params_from(json!({"query_timeout_secs": 20}));
+    assert_eq!(
+        effective_query_timeout_secs(&json!({"queryTimeoutSecs": 5}), &inner),
+        Some(5)
+    );
+    assert_eq!(
+        effective_query_timeout_secs(&json!({"query_timeout_secs": 0}), &inner),
+        None
+    );
+    assert_eq!(effective_query_timeout_secs(&json!({}), &inner), Some(20));
+}
+
+#[test]
+fn statement_timeout_sql_caps_overflow_at_i32_max() {
+    use crate::models::statement_timeout_sql;
+    let sql = statement_timeout_sql(Some(u64::MAX)).unwrap();
+    assert_eq!(sql, format!("SET LOCAL statement_timeout = '{}'", i32::MAX));
+}

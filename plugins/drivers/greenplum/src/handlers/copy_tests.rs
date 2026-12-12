@@ -4,7 +4,8 @@
 //! an empty/missing `query` returns a clear error before any DB call.
 
 use crate::handlers::copy::{
-    classify_column, insert_records, parse_page_size, read_rows, text_projection, ColumnRead,
+    classify_column, cursor_declare_sql, insert_records, on_conflict_clause, parse_page_size,
+    read_rows, text_projection, ColumnRead, OnConflict,
 };
 use serde_json::{json, Value};
 use tokio_postgres::types::Type;
@@ -278,4 +279,35 @@ fn projection_casts_by_position_and_keeps_the_query_on_its_own_lines() {
          SELECT 1, 1, now(), 1::money\n\
          ) AS tabularis_q(c1, c2, c3, c4)"
     );
+}
+
+// --- Greenplum 6/7 copy compatibility (ON CONFLICT & NO SCROLL cursor) ---
+
+#[test]
+fn on_conflict_clause_gates_skip_to_pg95_plus() {
+    assert_eq!(on_conflict_clause(OnConflict::Fail, 90_426), Ok(""));
+    assert_eq!(on_conflict_clause(OnConflict::Fail, 120_012), Ok(""));
+
+    let gp6_err = on_conflict_clause(OnConflict::Skip, 90_426).unwrap_err();
+    assert!(gp6_err.contains("9.5+"), "{gp6_err}");
+    assert!(gp6_err.contains("90426"), "{gp6_err}");
+
+    assert_eq!(
+        on_conflict_clause(OnConflict::Skip, 90_500),
+        Ok(" ON CONFLICT DO NOTHING")
+    );
+    assert_eq!(
+        on_conflict_clause(OnConflict::Skip, 120_012),
+        Ok(" ON CONFLICT DO NOTHING")
+    );
+}
+
+#[test]
+fn cursor_declare_sql_avoids_scroll_on_greenplum() {
+    let pg_sql = cursor_declare_sql("tabularis_copy_tab1", "SELECT 1", false);
+    assert!(pg_sql.contains("SCROLL CURSOR FOR"), "{pg_sql}");
+    assert!(!pg_sql.contains("NO SCROLL"), "{pg_sql}");
+
+    let gp_sql = cursor_declare_sql("tabularis_copy_tab1", "SELECT 1", true);
+    assert!(gp_sql.contains("NO SCROLL CURSOR FOR"), "{gp_sql}");
 }

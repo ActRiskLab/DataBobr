@@ -53,6 +53,7 @@ fn live_params(password: &str) -> Option<ConnectionParams> {
         startup_script: None,
         unix_socket_path: None,
         pooler_mode: None,
+        query_timeout_secs: None,
         read_only: false,
     })
 }
@@ -3977,6 +3978,7 @@ async fn unix_socket_dials_socket_not_tcp() {
         startup_script: None,
         unix_socket_path: Some(socket_path),
         pooler_mode: None,
+        query_timeout_secs: None,
         read_only: false,
     };
 
@@ -4045,6 +4047,7 @@ async fn prefer_unset_negotiates_tls_not_plaintext() {
         startup_script: None,
         unix_socket_path: None,
         pooler_mode: None,
+        query_timeout_secs: None,
         read_only: false,
     };
 

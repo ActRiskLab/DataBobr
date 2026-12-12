@@ -196,6 +196,17 @@ pub enum McpApprovalMode {
     Off,
 }
 
+/// Controls what SQL / query operations an AI or MCP client may execute
+/// against a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessMode {
+    ReadOnly,
+    SandboxWrite,
+    ApproveForMe,
+    FullAccess,
+}
+
 fn deserialize_mcp_approval_mode<'de, D>(
     deserializer: D,
 ) -> Result<Option<Option<McpApprovalMode>>, D::Error>
@@ -215,6 +226,22 @@ pub struct ConnectionParams {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub read_only: bool,
+    /// Access mode policy for AI / MCP clients. `None` inherits the global
+    /// default (`mcp_access_mode_default` or `mcp_readonly_default`).
+    #[serde(
+        default,
+        alias = "accessMode",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub access_mode: Option<AccessMode>,
+    /// Schemas (exact names or `prefix_*` wildcards, case-insensitive) that
+    /// `SandboxWrite` (and autonomous `ApproveForMe`) may mutate.
+    #[serde(
+        default,
+        alias = "allowedWriteSchemas",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub allowed_write_schemas: Vec<String>,
     /// Omit to preserve the current override on update; send null to inherit.
     /// Persisted connections omit the field when they inherit.
     #[serde(
@@ -398,6 +425,21 @@ pub struct ConnectionParams {
 impl ConnectionParams {
     pub(crate) fn strip_host_policy_for_plugin(&mut self) {
         self.mcp_approval_mode = None;
+        self.access_mode = None;
+        self.allowed_write_schemas.clear();
+    }
+
+    /// Resolves the effective access mode for this connection, preserving
+    /// backward compatibility with `read_only: bool` (`read_only == true`
+    /// always yields `AccessMode::ReadOnly`).
+    pub fn effective_access_mode(&self, default_mode: AccessMode) -> AccessMode {
+        if self.read_only {
+            AccessMode::ReadOnly
+        } else if let Some(m) = self.access_mode {
+            m
+        } else {
+            default_mode
+        }
     }
 
     pub(crate) fn normalize_saved_approval(&mut self) {

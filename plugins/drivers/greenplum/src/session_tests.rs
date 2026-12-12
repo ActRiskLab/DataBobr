@@ -63,3 +63,19 @@ async fn release_all_keeps_tracking_a_slot_a_run_holds() {
         .contains_key("session-tests-busy-shutdown"));
     drop(held);
 }
+
+#[test]
+fn release_cleanup_runs_rollback_before_discard_temp() {
+    use super::release_cleanup_statements;
+
+    assert_eq!(
+        release_cleanup_statements(true, true),
+        vec!["ROLLBACK", "DISCARD TEMP"]
+    );
+    assert_eq!(
+        release_cleanup_statements(false, true),
+        vec!["DISCARD TEMP"]
+    );
+    assert_eq!(release_cleanup_statements(true, false), vec!["ROLLBACK"]);
+    assert!(release_cleanup_statements(false, false).is_empty());
+}

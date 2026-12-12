@@ -732,7 +732,9 @@ fn persist_credential_profile_password(
     if password.is_empty() {
         return Err("Credential profile password cannot be empty".to_string());
     }
-    writes.set(runtime, profile_db_secret_account(profile_id), password)?;
+    writes
+        .set(runtime, profile_db_secret_account(profile_id), password)
+        .map_err(|error| crate::persistence::secret_store_unavailable_error(Some(&error)))?;
     for connection_id in crate::credential_profiles::connection_ids_for_profile(file, profile_id) {
         crate::credential_cache::invalidate_db_password(cache, &connection_id);
     }
@@ -847,10 +849,13 @@ fn persist_secrets_for_create(
         params.ssh_key_passphrase = None;
     }
     if let Some(uri) = non_empty(params.connection_uri.as_ref()) {
-        if !params.save_in_keychain.unwrap_or(false) {
+        if params.save_in_keychain == Some(false) {
             return Err("Connection URIs must be stored in the OS keychain".to_string());
         }
-        writes.set(runtime, secret_account(id, CONNECTION_URI_SUFFIX), uri)?;
+        params.save_in_keychain = Some(true);
+        writes
+            .set(runtime, secret_account(id, CONNECTION_URI_SUFFIX), uri)
+            .map_err(|error| crate::persistence::secret_store_unavailable_error(Some(&error)))?;
         params.connection_uri_in_keychain = Some(true);
         params.connection_uri = None;
     }
@@ -863,9 +868,16 @@ fn persist_passwords(
     params: &mut ConnectionParams,
     writes: &mut SecretWrites,
 ) -> Result<(), String> {
-    if !params.save_in_keychain.unwrap_or(false) {
+    if params.save_in_keychain == Some(false) {
         clear_profile_owned_inline_password(params);
-        return Ok(());
+        return crate::persistence::try_apply_secret_persistence(params, false);
+    }
+    if params.save_in_keychain.is_none() {
+        clear_profile_owned_inline_password(params);
+        if !crate::persistence::has_non_empty_plaintext_secret(params) {
+            return Ok(());
+        }
+        params.save_in_keychain = Some(true);
     }
     let mut password_writes = SecretWrites::default();
     let profile_id = params.credential_profile_id.clone();
@@ -899,13 +911,12 @@ fn persist_passwords(
     })();
     if let Err(error) = result {
         password_writes.rollback(runtime);
-        log::warn!("Keychain unavailable for connection {id}; storing passwords in the config file: {error}");
-        crate::persistence::apply_secret_persistence(params, false);
-    } else {
-        writes.append(password_writes);
-        crate::persistence::apply_secret_persistence(params, true);
+        return Err(crate::persistence::secret_store_unavailable_error(Some(
+            &error,
+        )));
     }
-    Ok(())
+    writes.append(password_writes);
+    crate::persistence::try_apply_secret_persistence(params, true)
 }
 
 fn merge_and_persist_update_secrets(
@@ -920,7 +931,9 @@ fn merge_and_persist_update_secrets(
         if !keychain {
             return Err("Connection URIs must be stored in the OS keychain".to_string());
         }
-        writes.set(runtime, secret_account(id, CONNECTION_URI_SUFFIX), uri)?;
+        writes
+            .set(runtime, secret_account(id, CONNECTION_URI_SUFFIX), uri)
+            .map_err(|error| crate::persistence::secret_store_unavailable_error(Some(&error)))?;
         params.connection_uri_in_keychain = Some(true);
     } else if keychain
         && existing.driver == params.driver
@@ -975,10 +988,15 @@ fn merge_and_persist_update_secrets(
             params.credential_profile_id.as_deref(),
         )?;
     }
-    if !params.ssh_enabled.unwrap_or(false) && keychain {
-        // Empty values delete the stored SSH secrets of a disabled tunnel.
-        params.ssh_password = Some(String::new());
-        params.ssh_key_passphrase = Some(String::new());
+    if !params.ssh_enabled.unwrap_or(false) {
+        if keychain {
+            // Empty values delete the stored SSH secrets of a disabled tunnel.
+            params.ssh_password = Some(String::new());
+            params.ssh_key_passphrase = Some(String::new());
+        } else {
+            params.ssh_password = None;
+            params.ssh_key_passphrase = None;
+        }
     }
     persist_passwords(runtime, id, params, writes)?;
     Ok(())
@@ -1049,7 +1067,9 @@ fn persist_plugin_secrets(
         params.extra.remove(key);
         let account = plugin_secret_account(id, &params.driver, key);
         match value {
-            Some(value) => writes.set(runtime, account, value)?,
+            Some(value) => writes
+                .set(runtime, account, value)
+                .map_err(|error| crate::persistence::secret_store_unavailable_error(Some(&error)))?,
             None => writes.delete(runtime, account)?,
         }
     }
@@ -1243,18 +1263,24 @@ pub(super) fn save_provider_connection(
             (CONNECTION_URI_SUFFIX, uri),
         ] {
             if let Some(value) = value.filter(|value| !value.is_empty()) {
-                writes.set(runtime, secret_account(&id, suffix), &value)?;
+                writes
+                    .set(runtime, secret_account(&id, suffix), &value)
+                    .map_err(|error| {
+                        crate::persistence::secret_store_unavailable_error(Some(&error))
+                    })?;
             }
         }
         if service_secrets
             .as_object()
             .is_some_and(|value| !value.is_empty())
         {
-            writes.set(
-                runtime,
-                crate::plugins::extension_policy::secret_key(&params.driver, &id),
-                &service_secrets.to_string(),
-            )?;
+            writes
+                .set(
+                    runtime,
+                    crate::plugins::extension_policy::secret_key(&params.driver, &id),
+                    &service_secrets.to_string(),
+                )
+                .map_err(|error| crate::persistence::secret_store_unavailable_error(Some(&error)))?;
         }
         let connection = SavedConnection {
             id,
@@ -2438,6 +2464,199 @@ pub(crate) mod connections_file_read_hooks {
 #[cfg(test)]
 #[path = "connections_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod fail_closed_tests {
+    use super::*;
+    use crate::models::DatabaseSelection;
+    use crate::runtime::events::NoopRuntimeEvents;
+    use crate::runtime::paths::FixedRuntimePaths;
+    use crate::runtime::secrets::RuntimeSecrets;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct FailingMemorySecrets {
+        values: Mutex<HashMap<String, String>>,
+        fail_suffix: Option<&'static str>,
+    }
+
+    impl RuntimeSecrets for FailingMemorySecrets {
+        fn get(&self, account: &str) -> Result<Option<String>, String> {
+            Ok(self
+                .values
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(account)
+                .cloned())
+        }
+
+        fn set(&self, account: &str, secret: &str) -> Result<(), String> {
+            if self
+                .fail_suffix
+                .is_some_and(|suffix| account.ends_with(suffix))
+            {
+                return Err("Keychain unavailable".to_string());
+            }
+            self.values
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(account.to_string(), secret.to_string());
+            Ok(())
+        }
+
+        fn delete(&self, account: &str) -> Result<(), String> {
+            self.values
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(account);
+            Ok(())
+        }
+    }
+
+    fn test_runtime(secrets: Arc<dyn RuntimeSecrets>) -> (tempfile::TempDir, RuntimeContext, Arc<ApplicationState>) {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = RuntimeContext::new(
+            Arc::new(FixedRuntimePaths::new(
+                dir.path().to_path_buf(),
+                dir.path().to_path_buf(),
+            )),
+            Arc::new(NoopRuntimeEvents),
+            secrets,
+        );
+        (dir, runtime, Arc::new(ApplicationState::default()))
+    }
+
+    fn postgres_params(password: Option<&str>, save_in_keychain: Option<bool>) -> ConnectionParams {
+        ConnectionParams {
+            driver: "postgresql".to_string(),
+            host: Some("127.0.0.1".to_string()),
+            port: Some(5432),
+            username: Some("postgres".to_string()),
+            password: password.map(str::to_string),
+            database: DatabaseSelection::Single("app".to_string()),
+            save_in_keychain,
+            ..ConnectionParams::default()
+        }
+    }
+
+    #[test]
+    fn save_connection_fails_closed_when_secret_store_write_fails() {
+        let secrets = Arc::new(FailingMemorySecrets {
+            values: Mutex::new(HashMap::new()),
+            fail_suffix: Some(":ssh"),
+        });
+        let (_dir, runtime, state) = test_runtime(secrets.clone());
+        let mut params = postgres_params(Some("db-secret"), Some(true));
+        params.ssh_enabled = Some(true);
+        params.ssh_password = Some("ssh-secret".to_string());
+
+        let err = save_connection(
+            &runtime,
+            &state,
+            "FailClosed".to_string(),
+            params,
+            Default::default(),
+            None,
+            None,
+        )
+        .unwrap_err();
+
+        assert!(err.contains("TABULARIS_SECRET_STORE=file"));
+        assert!(err.contains("secrets.enc.json"));
+        assert!(!runtime.paths.connections_file().exists());
+        assert!(secrets.values.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn save_connection_fails_closed_when_keychain_disabled_with_password() {
+        let secrets = Arc::new(FailingMemorySecrets::default());
+        let (_dir, runtime, state) = test_runtime(secrets);
+
+        let err = save_connection(
+            &runtime,
+            &state,
+            "NoPlaintext".to_string(),
+            postgres_params(Some("db-secret"), Some(false)),
+            Default::default(),
+            None,
+            None,
+        )
+        .unwrap_err();
+
+        assert!(err.contains("TABULARIS_SECRET_STORE=file"));
+        assert!(!runtime.paths.connections_file().exists());
+    }
+
+    #[test]
+    fn save_connection_allows_passwordless_connection_with_keychain_disabled() {
+        let secrets = Arc::new(FailingMemorySecrets::default());
+        let (_dir, runtime, state) = test_runtime(secrets);
+
+        let saved = save_connection(
+            &runtime,
+            &state,
+            "LocalSqlite".to_string(),
+            ConnectionParams {
+                driver: "sqlite".to_string(),
+                database: DatabaseSelection::Single("local.db".to_string()),
+                save_in_keychain: Some(false),
+                ..ConnectionParams::default()
+            },
+            Default::default(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(saved.params.driver, "sqlite");
+        assert!(runtime.paths.connections_file().exists());
+    }
+
+    #[test]
+    fn update_connection_fails_closed_instead_of_moving_secret_to_plaintext() {
+        let secrets = Arc::new(FailingMemorySecrets::default());
+        let (_dir, runtime, state) = test_runtime(secrets.clone());
+
+        let saved = save_connection(
+            &runtime,
+            &state,
+            "Keychained".to_string(),
+            postgres_params(Some("db-secret"), Some(true)),
+            Default::default(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let mut updated_params = saved.params.clone();
+        updated_params.save_in_keychain = Some(false);
+        let err = update_connection(
+            &runtime,
+            &state,
+            saved.id.clone(),
+            "Keychained".to_string(),
+            updated_params,
+            Default::default(),
+            None,
+            None,
+        )
+        .unwrap_err();
+
+        assert!(err.contains("TABULARIS_SECRET_STORE=file"));
+        assert_eq!(
+            runtime
+                .secrets
+                .get(&secret_account(&saved.id, DB_SECRET_SUFFIX))
+                .unwrap()
+                .as_deref(),
+            Some("db-secret")
+        );
+        let persisted = find_connection(&load_file(&runtime).unwrap(), &saved.id).unwrap();
+        assert_eq!(persisted.params.save_in_keychain, Some(true));
+        assert!(persisted.params.password.is_none());
+    }
+}
 
 pub async fn set_selected_databases(
     runtime: &RuntimeContext,

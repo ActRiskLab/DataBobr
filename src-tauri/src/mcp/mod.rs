@@ -13,7 +13,7 @@ use crate::drivers::registry as driver_registry;
 use crate::drivers::{mysql, sqlite};
 use crate::heartbeat;
 use crate::keychain_utils;
-use crate::models::{ConnectionParams, K8sConnection, SshConnection};
+use crate::models::{AccessMode, ConnectionParams, K8sConnection, SshConnection};
 use crate::paths;
 use crate::persistence;
 use crate::plugins;
@@ -1147,6 +1147,39 @@ async fn tool_describe_table(
     tool_result(&result, format)
 }
 
+fn dialect_name_for_sandbox<'a>(
+    capabilities: &crate::drivers::driver_trait::DriverCapabilities,
+    driver_id: &'a str,
+) -> &'a str {
+    match capabilities.sql_dialect {
+        Some(SqlDialect::Postgres) => "postgres",
+        Some(SqlDialect::Mssql) => "mssql",
+        Some(SqlDialect::Mysql) => "mysql",
+        Some(SqlDialect::Sqlite) => "sqlite",
+        _ => driver_id,
+    }
+}
+
+/// Resolves the effective MCP access mode and whether an explicit `AccessMode`
+/// was configured (or downgraded from `FullAccess`).
+fn resolve_mcp_access_mode(
+    config: &AppConfig,
+    params: &ConnectionParams,
+    conn_id: &str,
+    capabilities: &crate::drivers::driver_trait::DriverCapabilities,
+) -> (AccessMode, bool) {
+    if capabilities.readonly || params.read_only {
+        return (AccessMode::ReadOnly, true);
+    }
+    let explicit = params.access_mode.is_some() || config.mcp_access_mode_default.is_some();
+    let default_mode = config::default_mcp_access_mode(config, conn_id);
+    let mut mode = params.effective_access_mode(default_mode);
+    if mode == AccessMode::FullAccess && !config.allow_mcp_full_access {
+        mode = AccessMode::ApproveForMe;
+    }
+    (mode, explicit)
+}
+
 async fn tool_run_query(
     args: &serde_json::Map<String, Value>,
     config: &AppConfig,
@@ -1185,19 +1218,21 @@ async fn tool_run_query(
         resolve_db_driver(conn_id, database, config.active_external_drivers.as_deref()).await?;
     audit.connection_name = Some(conn.name.clone());
     let capabilities = driver.manifest().capabilities.clone();
+    let (access_mode, explicit_access_mode) =
+        resolve_mcp_access_mode(config, &db_params, &conn.id, &capabilities);
+    let sandbox_dialect = dialect_name_for_sandbox(&capabilities, &db_params.driver);
 
     // Classified after the database override so a driver that classifies its
     // own language sees the same connection the query will run against. SQL
     // drivers are read here as before; see `application::read_only` for the
     // rest. The same verdict feeds the saved connection's read-only policy
-    // below, the MCP read-only mode and the approval gate.
+    // below and all 4 MCP access modes.
     let kind =
         crate::application::read_only::classify_query(driver.as_ref(), &db_params, query).await;
     audit.query_kind = Some(kind.to_string());
 
-    // Read-only enforcement (fail-closed: unknown counts as write).
-    // A temporary write grant belongs to one UI window. This tool never enters
-    // that scope, so MCP and in-app AI tool calls stay on the saved policy.
+    // Connection-level read-only validation (`read_only: true` or intrinsic
+    // `capabilities.readonly`).
     crate::application::read_only::validate_kind(&db_params, &capabilities, kind).map_err(
         |message| {
             audit.status = "blocked_readonly".to_string();
@@ -1209,22 +1244,83 @@ async fn tool_run_query(
             }
         },
     )?;
-    if config::is_connection_readonly(config, &conn.id) && kind != "select" {
-        audit.status = "blocked_readonly".to_string();
-        let msg = "Query blocked by Tabularis read-only mode. Enable writes for this connection in Settings → MCP → Read-only mode.".to_string();
-        audit.error = Some(msg.clone());
-        return Err(JsonRpcError {
-            code: -32000,
-            message: msg,
-            data: None,
-        });
-    }
 
-    let approval = query_approval(
+    let legacy_approval = query_approval(
         config.mcp_approval_mode.as_deref(),
         conn.params.mcp_approval_mode.flatten(),
         kind,
     );
+
+    let approval = match access_mode {
+        AccessMode::ReadOnly => {
+            if kind != "select" {
+                audit.status = "blocked_readonly".to_string();
+                let msg = "Query blocked by Tabularis read-only mode. Enable writes for this connection in Settings → MCP → Read-only mode.".to_string();
+                audit.error = Some(msg.clone());
+                return Err(JsonRpcError {
+                    code: -32000,
+                    message: msg,
+                    data: None,
+                });
+            }
+            if legacy_approval == QueryApproval::Required {
+                QueryApproval::Required
+            } else {
+                QueryApproval::ProtectedRead
+            }
+        }
+        AccessMode::SandboxWrite => {
+            if kind == "select" {
+                if capabilities.read_only_queries || capabilities.readonly {
+                    QueryApproval::ProtectedRead
+                } else {
+                    QueryApproval::Disabled
+                }
+            } else if !capabilities.query_classification
+                && ai_activity::is_allowed_sandbox_write(
+                    query,
+                    sandbox_dialect,
+                    &db_params.allowed_write_schemas,
+                )
+            {
+                QueryApproval::Disabled
+            } else {
+                audit.status = "blocked_readonly".to_string();
+                let msg = "Query blocked by Tabularis sandbox write mode. Only reads, temporary tables, and writes targeting allowed schemas are permitted.".to_string();
+                audit.error = Some(msg.clone());
+                return Err(JsonRpcError {
+                    code: -32000,
+                    message: msg,
+                    data: None,
+                });
+            }
+        }
+        AccessMode::ApproveForMe => {
+            if kind == "select" {
+                if legacy_approval == QueryApproval::Required {
+                    QueryApproval::Required
+                } else if capabilities.read_only_queries || capabilities.readonly {
+                    QueryApproval::ProtectedRead
+                } else {
+                    QueryApproval::Disabled
+                }
+            } else if !db_params.allowed_write_schemas.is_empty()
+                && !capabilities.query_classification
+                && ai_activity::is_allowed_sandbox_write(
+                    query,
+                    sandbox_dialect,
+                    &db_params.allowed_write_schemas,
+                )
+            {
+                QueryApproval::Disabled
+            } else if !explicit_access_mode && legacy_approval == QueryApproval::Disabled {
+                QueryApproval::Disabled
+            } else {
+                QueryApproval::Required
+            }
+        }
+        AccessMode::FullAccess => QueryApproval::Disabled,
+    };
 
     // What will run, and what it was classified as. An edit made during
     // approval replaces both, so the two never describe different texts.
@@ -1322,10 +1418,13 @@ async fn tool_run_query(
                         audit.query = Some(effective_query.clone());
                         audit.query_kind = Some(new_kind.to_string());
 
-                        if config::is_connection_readonly(config, &conn.id) && new_kind != "select"
-                        {
+                        if access_mode == AccessMode::ReadOnly && new_kind != "select" {
                             audit.status = "blocked_readonly".to_string();
-                            let msg = "Edited query blocked by Tabularis read-only mode. Enable writes for this connection in Settings → MCP → Read-only mode.".to_string();
+                            let msg = if db_params.read_only {
+                                crate::application::read_only::WRITE_BLOCKED.to_string()
+                            } else {
+                                "Edited query blocked by Tabularis read-only mode. Enable writes for this connection in Settings → MCP → Read-only mode.".to_string()
+                            };
                             audit.error = Some(msg.clone());
                             return Err(JsonRpcError {
                                 code: -32000,
@@ -1398,10 +1497,10 @@ async fn tool_run_query(
                 data: None,
             }
         })?;
-    let run_read_only =
-        crate::application::read_only::connection_is_read_only(&db_params, &capabilities)
-            || config::is_connection_readonly(config, &conn.id)
-            || approval == QueryApproval::ProtectedRead;
+    let run_read_only = access_mode == AccessMode::ReadOnly
+        || (effective_kind == "select"
+            && (capabilities.read_only_queries || capabilities.readonly)
+            && access_mode != AccessMode::FullAccess);
     let result = if run_read_only {
         driver
             .execute_read_only_query(&db_params, &effective_query, Some(max_rows), 1, None)

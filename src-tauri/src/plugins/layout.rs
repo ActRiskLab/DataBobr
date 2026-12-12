@@ -21,7 +21,7 @@ pub(crate) fn is_kind_directory(name: &str) -> bool {
         .any(|kind| kind_directory(kind) == name)
 }
 
-pub(crate) fn driver_destination(root: &Path, id: &str) -> Result<PathBuf, String> {
+pub(crate) fn validate_driver_id(id: &str) -> Result<(), String> {
     if id.is_empty()
         || id.len() > 128
         || !id
@@ -30,6 +30,11 @@ pub(crate) fn driver_destination(root: &Path, id: &str) -> Result<PathBuf, Strin
     {
         return Err("Invalid driver package identity".into());
     }
+    Ok(())
+}
+
+pub(crate) fn driver_destination(root: &Path, id: &str) -> Result<PathBuf, String> {
+    validate_driver_id(id)?;
     Ok(root.join(kind_directory("driver")).join(id))
 }
 
@@ -89,8 +94,43 @@ pub(crate) fn driver_directories(root: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 pub(crate) fn resolve_driver(root: &Path, id: &str) -> Result<PathBuf, String> {
-    driver_destination(root, id)?;
+    validate_driver_id(id)?;
     driver_directories(root)?
+        .into_iter()
+        .find(|path| driver_identity(path).as_deref() == Some(id))
+        .ok_or_else(|| format!("Plugin '{}' is not installed", id))
+}
+
+/// Discover driver candidate directories across multiple roots in precedence
+/// order, skipping roots that do not exist without creating them.
+pub(crate) fn driver_candidates_in_roots(roots: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut paths = Vec::new();
+    for root in roots {
+        paths.extend(driver_candidates(root)?);
+    }
+    Ok(paths)
+}
+
+/// Discover unique driver directories across multiple roots in precedence order.
+/// Earlier roots (e.g. bundled `<exe_dir>/plugins/drivers/`) take precedence over
+/// later roots when the same driver id appears in more than one root.
+pub(crate) fn driver_directories_in_roots(roots: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut seen = HashSet::new();
+    Ok(driver_candidates_in_roots(roots)?
+        .into_iter()
+        .filter(|path| {
+            let id = driver_identity(path)
+                .unwrap_or_else(|| path.file_name().unwrap().to_string_lossy().into_owned());
+            seen.insert(id)
+        })
+        .collect())
+}
+
+/// Resolve a driver by `id` across multiple roots in precedence order.
+#[allow(dead_code)]
+pub(crate) fn resolve_driver_in_roots(roots: &[PathBuf], id: &str) -> Result<PathBuf, String> {
+    validate_driver_id(id)?;
+    driver_directories_in_roots(roots)?
         .into_iter()
         .find(|path| driver_identity(path).as_deref() == Some(id))
         .ok_or_else(|| format!("Plugin '{}' is not installed", id))
@@ -99,3 +139,46 @@ pub(crate) fn resolve_driver(root: &Path, id: &str) -> Result<PathBuf, String> {
 #[cfg(test)]
 #[path = "layout_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod multi_root_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn write_bundle(root: &Path, relative: &str, id: &str) -> PathBuf {
+        let path = root.join(relative);
+        fs::create_dir_all(&path).unwrap();
+        let manifest = json!({
+            "name": id,
+            "kind": "driver",
+            "version": "1.0.0",
+            "description": "fixture"
+        });
+        fs::write(path.join(".tabularium"), manifest.to_string()).unwrap();
+        path
+    }
+
+    #[test]
+    fn portable_roots_discover_all_and_prefer_earlier_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let bundled = temp.path().join("exe/plugins/drivers");
+        let custom = temp.path().join("custom-data/plugins");
+        let default = temp.path().join("appdata/plugins");
+        let missing = temp.path().join("missing-root");
+
+        let bundled_pg = write_bundle(&bundled, "postgres", "postgres");
+        let _shadowed_pg = write_bundle(&default, "drivers/postgres", "postgres");
+        let custom_mongo = write_bundle(&custom, "drivers/mongodb", "mongodb");
+        let default_redis = write_bundle(&default, "drivers/redis", "redis");
+
+        let roots = vec![bundled, missing.clone(), custom, default];
+        let discovered = driver_directories_in_roots(&roots).unwrap();
+
+        assert_eq!(discovered, vec![bundled_pg.clone(), custom_mongo.clone(), default_redis.clone()]);
+        assert_eq!(resolve_driver_in_roots(&roots, "postgres").unwrap(), bundled_pg);
+        assert_eq!(resolve_driver_in_roots(&roots, "mongodb").unwrap(), custom_mongo);
+        assert_eq!(resolve_driver_in_roots(&roots, "redis").unwrap(), default_redis);
+        assert!(resolve_driver_in_roots(&roots, "../bad").is_err());
+        assert!(!missing.exists());
+    }
+}

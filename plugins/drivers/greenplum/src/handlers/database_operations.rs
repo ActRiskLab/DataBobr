@@ -60,7 +60,10 @@ async fn execute(request: &Value) -> Result<(), String> {
         .unwrap_or("");
     let sql = match operation {
         "empty" => include_str!("database_empty.sql"),
-        "truncate" => include_str!("database_truncate.sql"),
+        "truncate" => {
+            let server_info = client::get_server_info(&params).await?;
+            truncate_database_sql(server_info.server_version_num)
+        }
         "drop" => {
             if uri_targets_database {
                 client::close_database_pool(&original_params)?;
@@ -97,4 +100,51 @@ async fn execute(request: &Value) -> Result<(), String> {
         .await
         .map_err(|e| client::format_pg_error(&e))?;
     tx.commit().await.map_err(|e| client::format_pg_error(&e))
+}
+
+const DATABASE_TRUNCATE_PRE_PG10_SQL: &str = r#"DO $tabularis$
+DECLARE targets text;
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+               WHERE c.relkind='f' AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema') THEN
+        RAISE EXCEPTION 'Database contains foreign tables; no data was changed';
+    END IF;
+    SELECT string_agg(format('%I.%I', n.nspname, c.relname), ', ' ORDER BY n.nspname, c.relname)
+    INTO targets
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relkind = 'r'
+      AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema';
+    IF targets IS NOT NULL THEN
+        EXECUTE 'TRUNCATE TABLE ' || targets || ' RESTART IDENTITY';
+    END IF;
+END
+$tabularis$;"#;
+
+/// Version-gate `NOT c.relispartition` (introduced in PostgreSQL 10 / Greenplum 7)
+/// so truncating a Greenplum 6 (PostgreSQL 9.4) database does not fail on
+/// missing `pg_class.relispartition`.
+pub(crate) fn truncate_database_sql(server_version_num: i32) -> &'static str {
+    if server_version_num >= 100_000 {
+        include_str!("database_truncate.sql")
+    } else {
+        DATABASE_TRUNCATE_PRE_PG10_SQL
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_database_sql;
+
+    #[test]
+    fn truncate_sql_gates_relispartition_to_pg10_plus() {
+        let gp6 = truncate_database_sql(90_426);
+        assert!(!gp6.contains("relispartition"));
+        assert!(gp6.contains("c.relkind = 'r'"));
+
+        let pg10 = truncate_database_sql(100_000);
+        assert!(pg10.contains("NOT c.relispartition"));
+
+        let gp7 = truncate_database_sql(120_012);
+        assert!(gp7.contains("NOT c.relispartition"));
+    }
 }

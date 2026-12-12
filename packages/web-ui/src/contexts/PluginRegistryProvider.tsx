@@ -8,11 +8,17 @@ import {toErrorMessage} from '@/utils/errors';
 import {getPluginUpdates} from '@/utils/pluginUpdates';
 import {APP_VERSION} from '@/version';
 
-export function PluginRegistryProvider({children}: {children: ReactNode}) {
+export function PluginRegistryProvider({
+    children,
+    offlineMode = true,
+}: {
+    children: ReactNode;
+    offlineMode?: boolean;
+}) {
     const {settings, isLoading: settingsLoading} = useSettings();
     const client = useTabularisClient();
     const [plugins, setPlugins] = useState<RegistryPluginWithStatus[]>([]);
-    const [loading, setLoading] = useState(true);
+    const [loading, setLoading] = useState(!offlineMode);
     const [error, setError] = useState<string | null>(null);
     const registryUrl = settings.tabulariumRegistryUrl;
     const requestId = useRef(0);
@@ -52,14 +58,19 @@ export function PluginRegistryProvider({children}: {children: ReactNode}) {
     }, [client, registryUrl]);
 
     useEffect(() => {
+        if (offlineMode) {
+            setLoading(false);
+            return;
+        }
         if (settingsLoading) return;
         void refresh();
         return () => {
             requestId.current += 1;
         };
-    }, [refresh, settingsLoading]);
+    }, [offlineMode, refresh, settingsLoading]);
 
     useEffect(() => {
+        if (offlineMode) return;
         let mounted = true;
         const subscriptions = (
             ['tabularis://plugin-installed', 'tabularis://plugin-activated'] as const
@@ -79,7 +90,7 @@ export function PluginRegistryProvider({children}: {children: ReactNode}) {
                 void subscription.then((unlisten) => unlisten()).catch(() => {});
             }
         };
-    }, [client, refresh]);
+    }, [client, offlineMode, refresh]);
 
     const updates = useMemo(() => getPluginUpdates(plugins, APP_VERSION), [plugins]);
     const value = useMemo(
