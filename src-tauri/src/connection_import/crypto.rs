@@ -6,9 +6,10 @@
 //!   `<hmac-sha256 hex (64)><iv hex (32)><base64(ciphertext)>`, AES-256-CBC,
 //!   key = `SHA-256(rawKeyString)`, plaintext = `JSON.stringify(value)`.
 //!
-//! Both reuse the already-vendored `openssl` crate.
+//! Both use pure-Rust `aes` and `cbc` crates.
 
-use openssl::symm::{decrypt, Cipher};
+use aes::{Aes128, Aes256};
+use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
 use sha2::{Digest, Sha256};
 
 /// DBeaver's hardcoded AES-128 key (see `DBeaverImporter.swift`).
@@ -28,7 +29,10 @@ pub fn decrypt_dbeaver(data: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let (iv, ciphertext) = data.split_at(16);
-    decrypt(Cipher::aes_128_cbc(), &DBEAVER_KEY, Some(iv), ciphertext).ok()
+    cbc::Decryptor::<Aes128>::new_from_slices(&DBEAVER_KEY, iv)
+        .ok()?
+        .decrypt_padded_vec_mut::<Pkcs7>(ciphertext)
+        .ok()
 }
 
 /// Decrypt one Beekeeper `simple-encryptor` payload and return the raw JSON
@@ -47,9 +51,15 @@ pub fn decrypt_beekeeper(payload: &str, key_string: &str) -> Option<Vec<u8>> {
         return None;
     }
     let ciphertext = base64_decode(cipher_b64)?;
+    if ciphertext.is_empty() {
+        return None;
+    }
 
     let key = Sha256::digest(key_string.as_bytes());
-    decrypt(Cipher::aes_256_cbc(), &key, Some(&iv), &ciphertext).ok()
+    cbc::Decryptor::<Aes256>::new_from_slices(&key, &iv)
+        .ok()?
+        .decrypt_padded_vec_mut::<Pkcs7>(&ciphertext)
+        .ok()
 }
 
 /// Decrypt a Beekeeper payload whose plaintext is a JSON string, returning the
@@ -88,13 +98,15 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openssl::symm::encrypt;
+    use cbc::cipher::BlockEncryptMut;
 
     #[test]
     fn dbeaver_roundtrip() {
         let plaintext = br##"{"conn":{"#connection":{"user":"bob","password":"secret"}}}"##;
         let iv = [7u8; 16];
-        let ct = encrypt(Cipher::aes_128_cbc(), &DBEAVER_KEY, Some(&iv), plaintext).unwrap();
+        let ct = cbc::Encryptor::<Aes128>::new_from_slices(&DBEAVER_KEY, &iv)
+            .unwrap()
+            .encrypt_padded_vec_mut::<Pkcs7>(plaintext);
         let mut blob = iv.to_vec();
         blob.extend_from_slice(&ct);
         assert_eq!(decrypt_dbeaver(&blob).unwrap(), plaintext);
@@ -113,7 +125,9 @@ mod tests {
         let key = Sha256::digest(key_string.as_bytes());
         let iv = [3u8; 16];
         let plaintext = serde_json::to_vec("hunter2").unwrap(); // JSON-encoded string
-        let ct = encrypt(Cipher::aes_256_cbc(), &key, Some(&iv), &plaintext).unwrap();
+        let ct = cbc::Encryptor::<Aes256>::new_from_slices(&key, &iv)
+            .unwrap()
+            .encrypt_padded_vec_mut::<Pkcs7>(&plaintext);
 
         let mut payload = "0".repeat(64); // hmac placeholder
         payload.push_str(&iv.iter().map(|b| format!("{:02x}", b)).collect::<String>());

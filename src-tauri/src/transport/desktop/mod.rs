@@ -56,14 +56,29 @@ use tauri::Manager;
 
 #[tauri::command]
 fn open_devtools(window: tauri::WebviewWindow) {
-    window.open_devtools();
-    log::info!("DevTools opened");
+    #[cfg(debug_assertions)]
+    {
+        window.open_devtools();
+        log::info!("DevTools opened");
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = window;
+        log::warn!("DevTools disabled in release build");
+    }
 }
 
 #[tauri::command]
 fn close_devtools(window: tauri::WebviewWindow) {
-    window.close_devtools();
-    log::info!("DevTools closed");
+    #[cfg(debug_assertions)]
+    {
+        window.close_devtools();
+        log::info!("DevTools closed");
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = window;
+    }
 }
 
 pub fn run(args: crate::cli::Args, log_buffer: crate::logger::SharedLogBuffer) {
@@ -303,7 +318,8 @@ pub fn run(args: crate::cli::Args, log_buffer: crate::logger::SharedLogBuffer) {
                 }
             }
 
-            // Open devtools automatically in debug mode
+            // Open devtools automatically in debug mode (only in debug builds)
+            #[cfg(debug_assertions)]
             if args.debug {
                 if let Some(window) = app.get_webview_window("main") {
                     window.open_devtools();

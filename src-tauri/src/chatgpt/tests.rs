@@ -3,9 +3,16 @@ use super::{
     protocol::{self, ResponseStream},
     storage::{self, Profile, Store, Tokens},
 };
+use aes_gcm::aead::OsRng;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use openssl::{hash::MessageDigest, pkey::PKey, rsa::Rsa, sign::Signer};
+use rsa::{
+    pkcs1v15::SigningKey,
+    signature::{SignatureEncoding, Signer},
+    traits::PublicKeyParts,
+    RsaPrivateKey,
+};
 use serde_json::{json, Value};
+use sha2::Sha256;
 
 #[test]
 fn pkce_matches_rfc7636_example() {
@@ -62,20 +69,19 @@ fn returning_callback_reuses_only_the_selected_client() {
 }
 
 fn signed_identity(claims: Value, alg: &str) -> (String, Value) {
-    let rsa = Rsa::generate(2048).unwrap();
-    let jwks = json!({ "keys": [{ "kid": "test", "kty": "RSA", "alg": "RS256", "use": "sig", "n": URL_SAFE_NO_PAD.encode(rsa.n().to_vec()), "e": URL_SAFE_NO_PAD.encode(rsa.e().to_vec()) }] });
-    let key = PKey::from_rsa(rsa).unwrap();
+    let rsa = RsaPrivateKey::new(&mut OsRng, 2048).unwrap();
+    let jwks = json!({ "keys": [{ "kid": "test", "kty": "RSA", "alg": "RS256", "use": "sig", "n": URL_SAFE_NO_PAD.encode(rsa.n().to_bytes_be()), "e": URL_SAFE_NO_PAD.encode(rsa.e().to_bytes_be()) }] });
     let message = format!(
         "{}.{}",
         URL_SAFE_NO_PAD.encode(json!({ "alg": alg, "kid": "test" }).to_string()),
         URL_SAFE_NO_PAD.encode(claims.to_string())
     );
-    let mut signer = Signer::new(MessageDigest::sha256(), &key).unwrap();
-    signer.update(message.as_bytes()).unwrap();
+    let signer = SigningKey::<Sha256>::new(rsa);
+    let signature = signer.sign(message.as_bytes());
     (
         format!(
             "{message}.{}",
-            URL_SAFE_NO_PAD.encode(signer.sign_to_vec().unwrap())
+            URL_SAFE_NO_PAD.encode(signature.to_bytes())
         ),
         jwks,
     )

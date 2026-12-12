@@ -1,5 +1,5 @@
 use aes_gcm::{
-    aead::{Aead, KeyInit},
+    aead::{rand_core::RngCore, Aead, KeyInit, OsRng},
     Aes256Gcm, Nonce,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -106,7 +106,8 @@ impl LockedStore {
             Some(key) => key,
             None if create => {
                 let mut key = [0u8; 32];
-                openssl::rand::rand_bytes(&mut key)
+                OsRng
+                    .try_fill_bytes(&mut key)
                     .map_err(|_| "Could not generate a ChatGPT storage key.")?;
                 let encoded = URL_SAFE_NO_PAD.encode(key);
                 crate::keychain_utils::set_ai_key("chatgpt-storage", &encoded)?;
@@ -159,7 +160,9 @@ impl LockedStore {
 pub(super) fn encrypt(key: &[u8], plain: &[u8]) -> Result<Vec<u8>, String> {
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| "Invalid ChatGPT storage key.")?;
     let mut nonce = [0u8; 12];
-    openssl::rand::rand_bytes(&mut nonce).map_err(|_| "Could not generate storage nonce.")?;
+    OsRng
+        .try_fill_bytes(&mut nonce)
+        .map_err(|_| "Could not generate storage nonce.")?;
     let encrypted = cipher
         .encrypt(Nonce::from_slice(&nonce), plain)
         .map_err(|_| "Could not encrypt ChatGPT storage.")?;

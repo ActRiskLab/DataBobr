@@ -1,0 +1,18 @@
+services:
+  mysql:
+    ports: !override
+      - "127.0.0.1:13306:3306"
+  elasticsearch:
+    ports: !override
+      - "127.0.0.1:19200:9200"
+  openmetadata-server:
+    environment:
+      PIPELINE_SERVICE_CLIENT_ENABLED: "false"
+    ports: !override
+      - "127.0.0.1:8585:8585"
+      - "127.0.0.1:8586:8586"
+  ingestion:
+    profiles:
+      - with-ingestion
+    ports: !override
+      - "127.0.0.1:18080:8080"

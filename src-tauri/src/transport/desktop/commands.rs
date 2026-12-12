@@ -1967,7 +1967,7 @@ pub async fn open_er_diagram_window(
         .map(|s| format!("/{}", s))
         .unwrap_or_default();
     let title = format!(
-        "tabularis - {} ({}{})",
+        "DataBobr - {} ({}{})",
         database_name, connection_name, schema_suffix
     );
     let mut url = format!(

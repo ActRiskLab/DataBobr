@@ -83,6 +83,6 @@ async function startApplication() {
 }
 
 void startApplication().catch((error: unknown) => {
-    console.error('Failed to start Tabularis:', error);
-    rootElement.textContent = `Unable to start Tabularis: ${toErrorMessage(error)}`;
+    console.error('Failed to start DataBobr:', error);
+    rootElement.textContent = `Unable to start DataBobr: ${toErrorMessage(error)}`;
 });

@@ -87,7 +87,7 @@ export function InfoTab() {
                 <div className="p-2">
                     <img
                         src={webPath('/logo.svg')}
-                        alt="tabularis"
+                        alt="DataBobr"
                         className="w-16 h-16 rounded-2xl mx-auto mb-4 shadow-lg shadow-accent-primary/30"
                         style={{
                             backgroundColor: !currentTheme?.id?.includes('-light')
@@ -97,7 +97,7 @@ export function InfoTab() {
                     />
                 </div>
 
-                <h1 className="text-3xl font-bold text-primary mb-2">tabularis</h1>
+                <h1 className="text-3xl font-bold text-primary mb-2">DataBobr</h1>
                 <p className="text-secondary max-w-lg mx-auto mb-6">
                     A lightweight, developer-focused database manager built with Tauri, Rust, and
                     React. Born from a &quot;vibe coding&quot; experiment to create a modern, native

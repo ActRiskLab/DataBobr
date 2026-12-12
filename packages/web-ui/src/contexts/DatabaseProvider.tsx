@@ -189,7 +189,7 @@ export const DatabaseProvider = ({children}: {children: ReactNode}) => {
     useEffect(() => {
         const updateTitle = async () => {
             try {
-                let title = 'tabularis';
+                let title = 'DataBobr';
                 if (activeConnectionName && activeDatabaseName) {
                     const schemaSuffix =
                         activeSchema && activeCapabilities?.schemas === true
@@ -198,7 +198,7 @@ export const DatabaseProvider = ({children}: {children: ReactNode}) => {
                     const dbDisplay = usesMultiDatabaseLayout(activeCapabilities, selectedDatabases)
                         ? (activeSchema ?? activeDatabaseName)
                         : activeDatabaseName;
-                    title = `tabularis - ${activeConnectionName} (${dbDisplay}${schemaSuffix})`;
+                    title = `DataBobr - ${activeConnectionName} (${dbDisplay}${schemaSuffix})`;
                 }
                 if (detectPlatformEnvironment() === 'tauri') {
                     await invoke('set_window_title', {title});

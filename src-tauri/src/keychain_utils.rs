@@ -2,7 +2,7 @@ use keyring::Entry;
 
 use crate::sandbox::{self, Sandbox};
 
-const SERVICE_NAME: &str = "tabularis";
+const SERVICE_NAME: &str = "databobr";
 
 /// Advice appended to keychain failures inside the Snap package.
 ///

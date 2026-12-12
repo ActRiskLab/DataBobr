@@ -5,6 +5,11 @@ description = "tabularis - A database manager for developers"
 authors = ["Debba"]
 edition = "2021"
 rust-version = "1.77.2"
+default-run = "databobr"
+
+[[bin]]
+name = "databobr"
+path = "src/main.rs"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -55,7 +60,7 @@ bytes = "1"
 ipnet = "2"
 toon-format = { version = "0.5.0", default-features = false }
 log = { version = "0.4", features = ["std"] }
-tauri = { version = "2.10.2", features = ["protocol-asset", "devtools"], optional = true }
+tauri = { version = "2.10.2", features = ["protocol-asset"], optional = true }
 tauri-plugin-log = { version = "2", optional = true }
 sqlx = { version = "0.8.6", features = ["runtime-tokio", "sqlite", "mysql", "tls-rustls-ring-native-roots", "chrono", "uuid", "rust_decimal", "json"] }
 tokio = { version = "1.49.0", features = ["full"] }
@@ -64,7 +69,9 @@ axum = { version = "0.7.9", features = ["ws"] }
 http-body-util = "0.1"
 tower-http = { version = "0.6.8", features = ["fs", "limit"] }
 open = "5.3.3"
-openssl = { version = "0.10", features = ["vendored"] }
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+rsa = { version = "0.9", features = ["sha2"] }
 uuid = { version = "1.20.0", features = ["v4", "serde"] }
 rust_decimal = { version = "1.36", features = ["serde"] }
 chrono = { version = "0.4.43", features = ["serde"] }
@@ -137,7 +144,7 @@ argon2 = "0.5"
 zeroize = "1.8"
 aes-gcm = "0.10"
 # Foreign-app connection import: plist (TablePlus/Sequel Ace), XML (DataGrip).
-# AES/MD5 decryption (DBeaver, Beekeeper) reuses the existing `openssl` dep.
+# AES/MD5 decryption (DBeaver, Beekeeper) uses pure-Rust `aes` and `cbc` crates.
 plist = "1.7"
 roxmltree = "0.20"
 

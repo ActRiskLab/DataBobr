@@ -1,5 +1,10 @@
+use aes_gcm::aead::{rand_core::RngCore, OsRng};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use openssl::{bn::BigNum, hash::MessageDigest, pkey::PKey, rsa::Rsa, sign::Verifier};
+use rsa::{
+    pkcs1v15::{Signature, VerifyingKey},
+    signature::Verifier,
+    BigUint, RsaPublicKey,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -13,7 +18,8 @@ pub(crate) fn now() -> u64 {
 
 pub(crate) fn random() -> Result<String, String> {
     let mut bytes = [0u8; 32];
-    openssl::rand::rand_bytes(&mut bytes)
+    OsRng
+        .try_fill_bytes(&mut bytes)
         .map_err(|_| "Could not prepare secure ChatGPT sign-in.")?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
@@ -117,19 +123,14 @@ pub(crate) fn verify_identity(
     {
         return Err(invalid());
     }
-    let n = BigNum::from_slice(&decode(key["n"].as_str().ok_or_else(invalid)?)?)
-        .map_err(|_| invalid())?;
-    let e = BigNum::from_slice(&decode(key["e"].as_str().ok_or_else(invalid)?)?)
-        .map_err(|_| invalid())?;
-    let rsa = Rsa::from_public_components(n, e).map_err(|_| invalid())?;
-    let key = PKey::from_rsa(rsa).map_err(|_| invalid())?;
-    let mut verifier = Verifier::new(MessageDigest::sha256(), &key).map_err(|_| invalid())?;
+    let n = BigUint::from_bytes_be(&decode(key["n"].as_str().ok_or_else(invalid)?)?);
+    let e = BigUint::from_bytes_be(&decode(key["e"].as_str().ok_or_else(invalid)?)?);
+    let rsa = RsaPublicKey::new(n, e).map_err(|_| invalid())?;
+    let verifier = VerifyingKey::<Sha256>::new(rsa);
+    let signature = Signature::try_from(decode(parts[2])?.as_slice()).map_err(|_| invalid())?;
     verifier
-        .update(format!("{}.{}", parts[0], parts[1]).as_bytes())
+        .verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &signature)
         .map_err(|_| invalid())?;
-    if !verifier.verify(&decode(parts[2])?).map_err(|_| invalid())? {
-        return Err(invalid());
-    }
     let identity: Identity = serde_json::from_slice(&decode(parts[1])?).map_err(|_| invalid())?;
     let valid_audience = identity.aud.as_str() == Some(client_id)
         || identity

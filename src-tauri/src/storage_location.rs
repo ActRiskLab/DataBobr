@@ -29,7 +29,9 @@ use std::sync::OnceLock;
 pub const POINTER_FILE: &str = "storage-location.json";
 
 /// Environment variable that overrides both the pointer file and the default.
-pub const ENV_VAR: &str = "TABULARIS_DATA_DIR";
+pub const ENV_VAR: &str = "DATABOBR_DATA_DIR";
+/// Legacy upstream env var supported as a fallback.
+pub const LEGACY_ENV_VAR: &str = "TABULARIS_DATA_DIR";
 
 /// Files/folders inside the config directory that are runtime state of the
 /// local machine and must not be copied to a new storage location.
@@ -95,6 +97,13 @@ struct PointerFile {
 
 static ACTIVE_OVERRIDE: OnceLock<Option<PathBuf>> = OnceLock::new();
 
+fn env_override_value() -> Option<String> {
+    std::env::var_os(ENV_VAR)
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os(LEGACY_ENV_VAR).filter(|v| !v.is_empty()))
+        .map(|v| v.to_string_lossy().into_owned())
+}
+
 /// Custom storage folder in effect for this process, if any. Resolved on the
 /// first call and cached for the process lifetime.
 pub fn active_override() -> Option<&'static Path> {
@@ -102,7 +111,7 @@ pub fn active_override() -> Option<&'static Path> {
         .get_or_init(|| {
             resolve_override_in(
                 &crate::paths::get_default_app_config_dir(),
-                std::env::var_os(ENV_VAR).map(|v| v.to_string_lossy().into_owned()),
+                env_override_value(),
             )
         })
         .as_deref()
@@ -110,7 +119,7 @@ pub fn active_override() -> Option<&'static Path> {
 
 /// Source of the folder this process is using.
 pub fn active_source() -> StorageLocationSource {
-    if std::env::var_os(ENV_VAR).is_some_and(|v| !v.is_empty()) && active_override().is_some() {
+    if env_override_value().is_some() && active_override().is_some() {
         StorageLocationSource::Env
     } else if active_override().is_some() {
         StorageLocationSource::Custom

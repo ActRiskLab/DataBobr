@@ -1,0 +1,163 @@
+name: Version suggestion
+
+# Computes the next-version suggestion for a PR and saves it as an artifact.
+# The comment itself is posted by version-suggestion-comment.yml, which runs on
+# `workflow_run` with a writable token. That split exists because GitHub blocks
+# `pull_request_target` by default on public repositories since 2026-12-02, and
+# a `pull_request` run from a fork only gets a read-only token (#115).
+on:
+  pull_request:
+    branches: [main]
+    # Default types are opened/synchronize/reopened, which miss title-only
+    # edits entirely. labeled/unlabeled added so changing the prerelease:*
+    # label alone re-triggers this job.
+    types: [opened, edited, reopened, synchronize, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+jobs:
+  version-suggestion:
+    name: Version suggestion
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: refs/heads/main
+
+      # Classify the PR title's Conventional Commits type + breaking-change
+      # flag into a version-bump class. Requires the prerelease:* label to
+      # know which channel (alpha/beta/rc/stable) to suggest — see README's
+      # "Contributing: PR Titles & Versioning" for the full convention.
+      - name: Classify PR title and resolve prerelease channel
+        id: classify
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_LABELS: ${{ toJson(github.event.pull_request.labels) }}
+        run: |
+          PATTERN='^([a-zA-Z]+)(\(([^)]+)\))?(!)?: (.+)$'
+          if [[ "$PR_TITLE" =~ $PATTERN ]]; then
+            TYPE="${BASH_REMATCH[1]}"
+            BANG="${BASH_REMATCH[4]}"
+          else
+            echo "::error::PR title does not match Conventional Commits format (type: subject) — cannot classify."
+            exit 1
+          fi
+
+          BREAKING=false
+          [ -n "$BANG" ] && BREAKING=true
+          if echo "$PR_BODY" | grep -qiE "^BREAKING[ -]CHANGE:"; then
+            BREAKING=true
+          fi
+
+          case "$TYPE" in
+            feat) CLASS=minor ;;
+            fix|refactor|perf) CLASS=patch ;;
+            docs|style|chore|test|ci|build) CLASS=none ;;
+            *) CLASS=none ;;
+          esac
+          [ "$BREAKING" = true ] && CLASS=major
+
+          CHANNEL=$(echo "$PR_LABELS" | jq -r '[.[] | select(.name | startswith("prerelease:")) | .name][0] // ""' | sed 's/^prerelease://')
+          if [ -z "$CHANNEL" ]; then
+            echo "::error::No prerelease:alpha|beta|rc|stable label found on this PR. Add one so the version suggestion knows which channel to target — see README's 'Contributing: PR Titles & Versioning'."
+            exit 1
+          fi
+          case "$CHANNEL" in
+            alpha|beta|rc|stable) ;;
+            *) echo "::error::Unrecognized prerelease label value '$CHANNEL' — expected alpha, beta, rc, or stable."; exit 1 ;;
+          esac
+
+          echo "type=$TYPE" >> "$GITHUB_OUTPUT"
+          echo "breaking=$BREAKING" >> "$GITHUB_OUTPUT"
+          echo "class=$CLASS" >> "$GITHUB_OUTPUT"
+          echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve baseline version
+        id: baseline
+        run: |
+          git fetch origin main --tags --quiet
+          TAG=$(git -C . describe --tags --abbrev=0 origin/main 2>/dev/null || true)
+          if [ -n "$TAG" ]; then
+            BASELINE="${TAG#v}"
+          else
+            BASELINE=$(git show origin/main:.tabularium | jq -r .version)
+          fi
+          echo "version=$BASELINE" >> "$GITHUB_OUTPUT"
+
+      - name: Compute suggestion
+        id: suggest
+        uses: actions/github-script@v9
+        env:
+          CLASS: ${{ steps.classify.outputs.class }}
+          CHANNEL: ${{ steps.classify.outputs.channel }}
+          BASELINE: ${{ steps.baseline.outputs.version }}
+        with:
+          script: |
+            function parseVersion(v) {
+              const m = v.match(/^(\d+)\.(\d+)\.(\d+)(?:-([a-zA-Z]+)\.(\d+))?$/);
+              if (!m) throw new Error(`Cannot parse version: ${v}`);
+              return {
+                major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]),
+                stage: m[4] || null, stageNum: m[5] ? Number(m[5]) : null,
+              };
+            }
+            function formatVersion(v) {
+              const base = `${v.major}.${v.minor}.${v.patch}`;
+              return v.stage ? `${base}-${v.stage}.${v.stageNum}` : base;
+            }
+            function bumpStable(v, cls) {
+              const out = { major: v.major, minor: v.minor, patch: v.patch, stage: null, stageNum: null };
+              if (cls === "major") { out.major += 1; out.minor = 0; out.patch = 0; }
+              else if (cls === "minor") { out.minor += 1; out.patch = 0; }
+              else if (cls === "patch") { out.patch += 1; }
+              return out;
+            }
+            function computeNextVersion(baselineStr, classification, channelLabel) {
+              const baseline = parseVersion(baselineStr);
+              if (channelLabel === "stable") {
+                if (baseline.stage) {
+                  return formatVersion({ major: baseline.major, minor: baseline.minor, patch: baseline.patch, stage: null, stageNum: null });
+                }
+                return formatVersion(bumpStable(baseline, classification));
+              }
+              if (baseline.stage === channelLabel) {
+                return formatVersion({ ...baseline, stageNum: baseline.stageNum + 1 });
+              }
+              let base = { major: baseline.major, minor: baseline.minor, patch: baseline.patch };
+              if (!baseline.stage) {
+                const bumped = bumpStable(baseline, classification);
+                base = { major: bumped.major, minor: bumped.minor, patch: bumped.patch };
+              }
+              return formatVersion({ ...base, stage: channelLabel, stageNum: 1 });
+            }
+
+            const cls = process.env.CLASS;
+            core.setOutput("suggested", cls === "none" ? "" : computeNextVersion(process.env.BASELINE, cls, process.env.CHANNEL));
+
+      - name: Save suggestion for the comment workflow
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          TYPE: ${{ steps.classify.outputs.type }}
+          CLASS: ${{ steps.classify.outputs.class }}
+          CHANNEL: ${{ steps.classify.outputs.channel }}
+          BREAKING: ${{ steps.classify.outputs.breaking }}
+          BASELINE: ${{ steps.baseline.outputs.version }}
+          SUGGESTED: ${{ steps.suggest.outputs.suggested }}
+        run: |
+          mkdir -p suggestion
+          jq -n \
+            --argjson pr "$PR_NUMBER" \
+            --arg type "$TYPE" --arg class "$CLASS" --arg channel "$CHANNEL" \
+            --arg breaking "$BREAKING" --arg baseline "$BASELINE" --arg suggested "$SUGGESTED" \
+            '{pr: $pr, type: $type, class: $class, channel: $channel, breaking: ($breaking == "true"), baseline: $baseline, suggested: $suggested}' \
+            > suggestion/suggestion.json
+          cat suggestion/suggestion.json
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: version-suggestion
+          path: suggestion/suggestion.json
+          retention-days: 1

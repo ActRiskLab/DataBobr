@@ -17,7 +17,7 @@ use crate::runtime::RuntimeContext;
 #[cfg(test)]
 mod tests;
 
-const SERVICE_NAME: &str = "tabularis";
+const SERVICE_NAME: &str = "databobr";
 const KEYCHAIN_USER: &str = "connections-backup";
 
 pub const FILE_PREFIX: &str = "tabularis-backup-";

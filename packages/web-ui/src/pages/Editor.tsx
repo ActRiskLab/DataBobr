@@ -1077,7 +1077,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
     useEffect(() => {
         const updateTitle = async () => {
             try {
-                let title = 'tabularis';
+                let title = 'DataBobr';
                 if (activeConnectionName && activeDatabaseName) {
                     const schemaSuffix =
                         activeSchema && activeCapabilities?.schemas === true
@@ -1089,7 +1089,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                     } else {
                         dbDisplay = activeDatabaseName;
                     }
-                    title = `tabularis - ${activeConnectionName} (${dbDisplay}${schemaSuffix})`;
+                    title = `DataBobr - ${activeConnectionName} (${dbDisplay}${schemaSuffix})`;
                 }
                 if (platform.negotiation.environment === 'browser') {
                     document.title = title;

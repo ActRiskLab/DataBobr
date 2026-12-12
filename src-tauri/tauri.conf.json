@@ -1,8 +1,9 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
-  "productName": "tabularis",
+  "productName": "DataBobr",
   "version": "0.36.0",
-  "identifier": "tabularis",
+  "identifier": "databobr",
+  "mainBinaryName": "databobr",
   "build": {
     "frontendDist": "../packages/web-ui/dist",
     "devUrl": "http://localhost:5173",
@@ -12,7 +13,7 @@
   "app": {
     "windows": [
       {
-        "title": "tabularis",
+        "title": "DataBobr",
         "dragDropEnabled": false,
         "width": 1280,
         "height": 800,

@@ -1,6 +1,6 @@
 use keyring::Entry;
 
-const SERVICE_NAME: &str = "tabularis";
+const SERVICE_NAME: &str = "databobr";
 
 pub trait RuntimeSecrets: Send + Sync {
     fn get(&self, account: &str) -> Result<Option<String>, String>;

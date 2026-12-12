@@ -2,7 +2,7 @@ use directories::ProjectDirs;
 use std::path::{Path, PathBuf};
 
 fn project_dirs() -> Option<ProjectDirs> {
-    ProjectDirs::from("", "", "tabularis")
+    ProjectDirs::from("", "", "databobr")
 }
 
 /// On Windows the `directories` crate nests a `config`/`data` leaf under
@@ -26,7 +26,7 @@ pub fn get_default_app_config_dir() -> PathBuf {
     match project_dirs() {
         Some(proj_dirs) => unnested_app_dir(proj_dirs.config_dir(), cfg!(target_os = "windows")),
         // Fallback for weird environments
-        None => PathBuf::from(".config/tabularis"),
+        None => PathBuf::from(".config/databobr"),
     }
 }
 
@@ -37,7 +37,7 @@ pub fn get_default_app_data_dir() -> PathBuf {
     match project_dirs() {
         Some(proj_dirs) => unnested_app_dir(proj_dirs.data_dir(), cfg!(target_os = "windows")),
         // Fallback for weird environments
-        None => PathBuf::from(".local/share/tabularis"),
+        None => PathBuf::from(".local/share/databobr"),
     }
 }
 

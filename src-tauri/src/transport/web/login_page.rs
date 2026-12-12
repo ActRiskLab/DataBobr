@@ -43,6 +43,6 @@ pub(super) fn render_login_page(action: &str, error: Option<&str>, target: Optio
         })
         .unwrap_or_default();
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>Tabularis Web sign in</title><style>{LOGIN_PAGE_STYLE}</style></head><body><main>{LOGO_SVG}<h1>Sign in to Tabularis Web</h1><p class=\"hint\">Enter the password for this server.</p>{error}<form method=\"post\" action=\"{action}\">{target}<label for=\"password\">Password</label><input id=\"password\" type=\"password\" name=\"password\" required autofocus autocomplete=\"current-password\"{described}><button type=\"submit\">Sign in</button></form></main></body></html>"
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>DataBobr Web sign in</title><style>{LOGIN_PAGE_STYLE}</style></head><body><main>{LOGO_SVG}<h1>Sign in to DataBobr Web</h1><p class=\"hint\">Enter the password for this server.</p>{error}<form method=\"post\" action=\"{action}\">{target}<label for=\"password\">Password</label><input id=\"password\" type=\"password\" name=\"password\" required autofocus autocomplete=\"current-password\"{described}><button type=\"submit\">Sign in</button></form></main></body></html>"
     )
 }
