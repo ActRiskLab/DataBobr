@@ -148,6 +148,9 @@ pub async fn get_create_foreign_key_sql(id: Value, params: &Value) -> Value {
 
 pub async fn drop_index(id: Value, params: &Value) -> Value {
     let conn_params = ConnectionParams::from_value(inner_params(params));
+    if conn_params.read_only {
+        return error_response(id, -32603, "Connection is read-only");
+    }
     let index_name = params
         .get("index_name")
         .and_then(Value::as_str)
@@ -166,6 +169,9 @@ pub async fn drop_index(id: Value, params: &Value) -> Value {
 
 pub async fn drop_foreign_key(id: Value, params: &Value) -> Value {
     let conn_params = ConnectionParams::from_value(inner_params(params));
+    if conn_params.read_only {
+        return error_response(id, -32603, "Connection is read-only");
+    }
     let table = params.get("table").and_then(Value::as_str).unwrap_or("");
     let fk_name = params.get("fk_name").and_then(Value::as_str).unwrap_or("");
     let schema = params

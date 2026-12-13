@@ -197,6 +197,12 @@ fn release_channel<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> String {
 #[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn check_for_updates(app: AppHandle, force: bool) -> Result<UpdateCheckResult, String> {
+    if crate::plugins::registry::is_offline_mode() {
+        return Err(format!(
+            "Offline mode is enabled ({}=true); update check disabled",
+            crate::plugins::registry::OFFLINE_MODE_ENV
+        ));
+    }
     // Package-managed installations should not use the built-in updater.
     if is_managed_package() {
         return Err("Updates are managed by the package manager".to_string());
@@ -348,6 +354,13 @@ pub async fn check_for_updates(app: AppHandle, force: bool) -> Result<UpdateChec
 pub async fn download_and_install_update(app: AppHandle) -> Result<(), String> {
     if is_managed_package() {
         return Err("Updates are managed by the package manager".to_string());
+    }
+
+    if crate::plugins::registry::is_offline_mode() {
+        return Err(format!(
+            "Offline mode is enabled ({}=true); update installation disabled",
+            crate::plugins::registry::OFFLINE_MODE_ENV
+        ));
     }
 
     // Use tauri-plugin-updater to handle the download and installation.

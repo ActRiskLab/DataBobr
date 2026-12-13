@@ -273,7 +273,7 @@ pub struct AppConfig {
     /// Opt-in gate required before `AccessMode::FullAccess` can execute
     /// without client-side blocking or approval prompts. Defaults to `false`.
     #[serde(default)]
-    pub allow_mcp_full_access: bool,
+    pub allow_mcp_full_access: Option<bool>,
 
     // ----- MCP Approval Gate -----
     /// `"off"` | `"writes_only"` | `"all"`. Default: `"writes_only"`.
@@ -969,7 +969,7 @@ mod tests {
     fn mcp_access_mode_fields_default_and_round_trip() {
         let legacy: AppConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy.mcp_access_mode_default, None);
-        assert!(!legacy.allow_mcp_full_access);
+        assert_eq!(legacy.allow_mcp_full_access, None);
 
         let json = r#"{
             "mcpAccessModeDefault": "sandbox_write",
@@ -980,7 +980,7 @@ mod tests {
             config.mcp_access_mode_default,
             Some(crate::models::AccessMode::SandboxWrite)
         );
-        assert!(config.allow_mcp_full_access);
+        assert_eq!(config.allow_mcp_full_access, Some(true));
 
         let saved = serde_json::to_string(&config).unwrap();
         assert!(saved.contains("mcpAccessModeDefault"));

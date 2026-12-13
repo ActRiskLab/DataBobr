@@ -47,6 +47,7 @@ pub(crate) fn has_non_empty_plaintext_secret(params: &ConnectionParams) -> bool 
         || has_non_empty(&params.ssh_password)
         || has_non_empty(&params.ssh_key_passphrase)
         || has_non_empty(&params.connection_uri)
+        || has_non_empty(&params.socks5_proxy_password)
 }
 
 fn connections_file_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -151,6 +152,7 @@ fn write_connections_file_with_policy(
                 c.params.ssh_password = None;
                 c.params.ssh_key_passphrase = None;
                 c.params.connection_uri = None;
+                c.params.socks5_proxy_password = None;
             }
         }
         if !allow_plaintext && has_non_empty_plaintext_secret(&c.params) {
@@ -217,6 +219,7 @@ pub fn apply_secret_persistence(params: &mut ConnectionParams, keychain_stored: 
         params.password = None;
         params.ssh_password = None;
         params.ssh_key_passphrase = None;
+        params.socks5_proxy_password = None;
     } else if allow_plaintext_secrets() {
         params.save_in_keychain = Some(false);
     }
@@ -254,6 +257,7 @@ fn try_apply_secret_persistence_with_policy(
         params.password = None;
         params.ssh_password = None;
         params.ssh_key_passphrase = None;
+        params.socks5_proxy_password = None;
         Ok(())
     } else {
         Err(secret_store_unavailable_error(None))

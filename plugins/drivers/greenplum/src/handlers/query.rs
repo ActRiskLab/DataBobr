@@ -15,6 +15,9 @@ use crate::utils::identifiers::quote_identifier;
 
 pub async fn execute_query(id: Value, params: &Value) -> Value {
     let conn_params = ConnectionParams::from_value(inner_params(params));
+    if conn_params.read_only {
+        return error_response(id, -32603, "Connection is read-only");
+    }
     let query = params.get("query").and_then(Value::as_str).unwrap_or("");
     let limit = params
         .get("limit")
@@ -75,6 +78,9 @@ pub async fn execute_query(id: Value, params: &Value) -> Value {
 
 pub async fn execute_query_batch(id: Value, params: &Value) -> Value {
     let conn_params = ConnectionParams::from_value(inner_params(params));
+    if conn_params.read_only {
+        return error_response(id, -32603, "Connection is read-only");
+    }
     let queries: Vec<String> = params
         .get("queries")
         .and_then(Value::as_array)
@@ -197,77 +203,64 @@ async fn run_batch_in_session(
     let manual_commit = session.is_some_and(|tab| tab.manual_commit);
 
     let mut results: Vec<Value> = Vec::new();
-    for query in queries {
-        if starts_manual_transaction(manual_commit, in_transaction, query) {
-            begin_manual_transaction(&pg_client, conn_params, pending_search_path.take()).await?;
-            in_transaction = true;
-        }
-        let start = Instant::now();
-
-        let search_path_with_query = match pending_search_path.take() {
-            Some(s) if travels_with_search_path(conn_params, query) => Some(s),
-            Some(s) => {
-                apply_search_path(&pg_client, s).await?;
-                None
+    let batch_result: Result<(), String> = async {
+        for query in queries {
+            if starts_manual_transaction(manual_commit, in_transaction, query) {
+                begin_manual_transaction(&pg_client, conn_params, pending_search_path.take())
+                    .await?;
+                in_transaction = true;
             }
-            None => None,
-        };
+            let start = Instant::now();
 
-        // On a transaction-mode pooler, a result-set query with non-builtin
-        // column types needs its column types pre-resolved before the data
-        // fetch, or `query_typed`'s internal `typeinfo_statement` fires
-        // mid-stream and deadlocks on large results (#169, same root as
-        // #166/#168). `exec_query` routes single queries to the one-shot
-        // pinned path (`exec_query_pooled_txn`) for this; the batch path
-        // bypasses `exec_query`, so it makes the same routing decision here.
-        // The routing keys on whether the SELECT must run on this shared
-        // connection, with three cases (plus the cancel-guard note):
-        //
-        // * `in_transaction` (the user's `BEGIN` has pinned the backend on
-        //   this shared connection — either a session-pinned batch reusing a
-        //   prior `BEGIN`, or a bare batch whose earlier statement was
-        //   `BEGIN`): a plain `prepare` inside that transaction is safe (no
-        //   reassignment can orphan the named statement) and keeps the
-        //   SELECT on the same connection where transaction-local state
-        //   (temp tables, SET variables) is visible. Run
-        //   `exec_query_on_client` with `pre_resolve_types = true`.
-        // * `session_state_set` (a prior non-result-set statement in this
-        //   bare batch set session-local state — a session `SET` or a
-        //   `CREATE TEMP TABLE` outside a transaction — #173): the SELECT
-        //   must stay on this shared connection to see that state. A fresh
-        //   one-shot connection never saw the `SET`/temp table (the one-shot
-        //   applies only the host's `schema` via `SET LOCAL`), so routing it
-        //   there would silently lose the state — wrong float precision, or
-        //   `ERROR: relation "t" does not exist`. Keep it on the shared
-        //   client with `pre_resolve_types = true` (the same path as the
-        //   `in_transaction` case). On a real PgBouncer a session `SET`
-        //   between autocommit statements is already lost to backend
-        //   reassignment (pre-existing on `main`), so this primarily
-        //   restores the direct-PostgreSQL + `pooler_mode=transaction`
-        //   config (one TCP connection = one backend, held) and the
-        //   temp-table case; see `sets_session_local_state` for the
-        //   classifier and why transaction-scoped forms are excluded.
-        // * Otherwise (no open transaction, no prior session state): route
-        //   to the one-shot pinned path (`exec_query_pooled_txn`) — the
-        //   proven #164 mechanism. The one-shot client dies with its stale
-        //   client-side type cache; the shared batch client sits idle for
-        //   that one query (acceptable: when there's no transaction and no
-        //   session state there's nothing to lose by using a different
-        //   connection). A plain `prepare` here could collide across
-        //   reassignment (the `s0`→`s1` shift that killed the removed
-        //   pre-warm, ca33b98), so the one-shot is the safe choice.
-        //
-        // Non-result-set statements (DDL, writes) and direct connections
-        // stay on the shared cached client — the unnamed protocol is
-        // pooler-safe and needs no pinning (#149, #168).
-        let shared_client = in_transaction || session_state_set;
-        // Both arms of the pooler-result-set branch converge on `QueryOutcome`;
-        // the one-shot path wraps its `Result` with `txn_aborted=false` (it
-        // runs inside its *own* BEGIN/COMMIT and ROLLBACKs internally on error,
-        // so it never leaves the *user's* transaction aborted — #164).
-        let outcome: QueryOutcome =
-            if conn_params.is_transaction_pooler() && returns_result_set(query) {
-                if shared_client {
+            let search_path_with_query = match pending_search_path.take() {
+                Some(s) if travels_with_search_path(conn_params, query) => Some(s),
+                Some(s) => {
+                    apply_search_path(&pg_client, s).await?;
+                    None
+                }
+                None => None,
+            };
+
+            let shared_client = in_transaction || session_state_set;
+            let outcome: QueryOutcome =
+                if conn_params.is_transaction_pooler() && returns_result_set(query) {
+                    if shared_client {
+                        run_client_query_with_timeout(
+                            &pg_client,
+                            conn_params,
+                            query,
+                            limit,
+                            page,
+                            in_transaction,
+                            /* pre_resolve_types = */ true,
+                            timeout_secs,
+                            None,
+                        )
+                        .await?
+                    } else {
+                        drop(cancel_guard.take());
+                        let result = exec_query_pooled_txn(
+                            conn_params,
+                            query,
+                            limit,
+                            page,
+                            schema,
+                            request_id,
+                            /* read_only = */ false,
+                            timeout_secs,
+                        )
+                        .await;
+                        cancel_guard = Some(cancel::CancelGuard::register(
+                            request_id.as_u64(),
+                            &pg_client,
+                            conn_params.clone(),
+                        ));
+                        QueryOutcome {
+                            result,
+                            txn_aborted: false,
+                        }
+                    }
+                } else {
                     run_client_query_with_timeout(
                         &pg_client,
                         conn_params,
@@ -275,112 +268,49 @@ async fn run_batch_in_session(
                         limit,
                         page,
                         in_transaction,
-                        /* pre_resolve_types = */ true,
+                        !conn_params.is_transaction_pooler(),
                         timeout_secs,
-                        None,
+                        search_path_with_query,
                     )
                     .await?
-                } else {
-                    // No open transaction pins the backend and no prior statement
-                    // set session state. Route to the one-shot pinned path. The
-                    // one-shot client acquired inside `exec_query_pooled_txn` is
-                    // its own connection (never returned to a pool, so no stale
-                    // client-side type cache hazard — #164's core property).
-                    //
-                    // Cancel-guard coexistence: `exec_query_pooled_txn` registers
-                    // its own `CancelGuard` under the SAME `request_id` we hold
-                    // below. `cancel::insert_action` is a `HashMap::insert`
-                    // (overwrite), and the one-shot's guard `Drop` removes the
-                    // key entirely — so if we kept a single guard across the whole
-                    // batch, the one-shot would evict it and every subsequent
-                    // shared-client query would lose cancel coverage (#126's
-                    // "a late cancel is never a no-op for an in-flight query"
-                    // guarantee). Take+drop our guard so the one-shot owns the
-                    // map entry while it runs, then re-register for the shared
-                    // client before the next iteration.
-                    drop(cancel_guard.take());
-                    let result = exec_query_pooled_txn(
-                        conn_params,
-                        query,
-                        limit,
-                        page,
-                        schema,
-                        request_id,
-                        /* read_only = */ false,
-                        timeout_secs,
-                    )
-                    .await;
-                    cancel_guard = Some(cancel::CancelGuard::register(
-                        request_id.as_u64(),
-                        &pg_client,
-                        conn_params.clone(),
-                    ));
-                    QueryOutcome {
-                        result,
-                        txn_aborted: false,
-                    }
-                }
-            } else {
-                // Non-result-set (DDL, writes) or direct connection — the
-                // unnamed protocol is pooler-safe and needs no pre-resolve.
-                // `cancel_guard` stays registered for this shared client.
-                // `in_transaction` is threaded for the direct-connection batch
-                // path inside a user's `BEGIN` (pre-existing from #168): a
-                // prepare failure there aborts the txn the same way (#170).
-                run_client_query_with_timeout(
-                    &pg_client,
-                    conn_params,
-                    query,
-                    limit,
-                    page,
-                    in_transaction,
-                    !conn_params.is_transaction_pooler(),
-                    timeout_secs,
-                    search_path_with_query,
-                )
-                .await?
-            };
-        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                };
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
 
-        in_transaction = in_transaction_after_outcome(
-            transaction_effect(query),
-            outcome.result.is_ok(),
-            in_transaction,
-            outcome.txn_aborted,
-        );
-        // Track session-local state set by a non-result-set statement so a
-        // later result-set SELECT in this bare batch routes to the shared
-        // client above instead of the one-shot (#173). A `SET`/`CREATE TEMP
-        // TABLE` here flips the flag; result-set statements and transaction
-        // verbs don't, and `SET LOCAL` deliberately doesn't (transaction-
-        // scoped, not session-local). Sticky once set. Gated on success, like
-        // `in_transaction` above: a `SET`/`CREATE TEMP TABLE` the server
-        // rejected established no session state, so it must not steer a later
-        // SELECT onto the shared client (which, outside a transaction on a
-        // real pooler, runs an unpinned `prepare`).
-        if outcome.result.is_ok() && sets_session_local_state(query) {
-            session_state_set = true;
-        }
+            in_transaction = in_transaction_after_outcome(
+                transaction_effect(query),
+                outcome.result.is_ok(),
+                in_transaction,
+                outcome.txn_aborted,
+            );
+            if outcome.result.is_ok() && sets_session_local_state(query) {
+                session_state_set = true;
+            }
 
-        match outcome.result {
-            Ok(result) => results.push(json!({
-                "result": result,
-                "error": null,
-                "execution_time_ms": elapsed_ms,
-            })),
-            Err(e) => results.push(json!({
-                "result": null,
-                "error": e,
-                "execution_time_ms": elapsed_ms,
-            })),
+            match outcome.result {
+                Ok(result) => results.push(json!({
+                    "result": result,
+                    "error": null,
+                    "execution_time_ms": elapsed_ms,
+                })),
+                Err(e) => results.push(json!({
+                    "result": null,
+                    "error": e,
+                    "execution_time_ms": elapsed_ms,
+                })),
+            }
         }
+        Ok(())
     }
+    .await;
     // `cancel_guard` drops here, deregistering the cancel handle before the
     // connection is re-pinned or released below, so a cancel racing the end
-    // of the batch can't target a query that's already done. It is `Some`
-    // here except after a final one-shot query (which left it `None`); a `None`
-    // drop is a no-op, so the map is clean either way.
+    // of the batch can't target a query that's already done.
     drop(cancel_guard);
+
+    if let Err(e) = batch_result {
+        session::release_client(pg_client, in_transaction, session_state_set).await;
+        return Err(e);
+    }
 
     match slot.as_mut() {
         Some(slot) if in_transaction || session_state_set => {
@@ -532,6 +462,9 @@ pub async fn explain_query(id: Value, params: &Value) -> Value {
         .get("analyze")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    if conn_params.read_only && analyze {
+        return error_response(id, -32603, "Connection is read-only");
+    }
     let schema = params.get("schema").and_then(Value::as_str);
     let timeout_secs = crate::models::effective_query_timeout_secs(params, &conn_params);
 
@@ -629,10 +562,20 @@ async fn exec_query(
     )
     .await?;
 
-    // If a single no-session query created a temp table, drop it before the
-    // connection returns to the shared pool so it cannot leak across tabs.
-    if outcome.result.is_ok() && sets_session_local_state(query) {
-        session::discard_temp_and_release(pg_client).await;
+    // If a no-session query accidentally opened a transaction (`BEGIN` /
+    // `COMMIT AND CHAIN`) or created session-local state (`CREATE TEMP TABLE` /
+    // `SET`), roll back and/or `DISCARD TEMP` before returning the connection
+    // to the shared pool so state cannot leak across tabs.
+    let left_in_txn = outcome.result.is_ok()
+        && in_transaction_after_outcome(
+            transaction_effect(query),
+            true,
+            false,
+            outcome.txn_aborted,
+        );
+    let created_session_state = outcome.result.is_ok() && sets_session_local_state(query);
+    if left_in_txn || created_session_state {
+        session::release_client(pg_client, left_in_txn, created_session_state).await;
     }
 
     // `txn_aborted` can only be true inside an open transaction, which this
@@ -652,7 +595,7 @@ pub(crate) fn can_wrap_statement_in_timeout_txn(query: &str) -> bool {
     if transaction_effect(query) != TransactionEffect::None {
         return false;
     }
-    let words = leading_keywords(query, 4);
+    let words = leading_keywords(query, 8);
     let first = words.first().map(String::as_str);
     let second = words.get(1).map(String::as_str);
     let third = words.get(2).map(String::as_str);
@@ -660,8 +603,21 @@ pub(crate) fn can_wrap_statement_in_timeout_txn(query: &str) -> bool {
     match first {
         Some("VACUUM" | "DISCARD") => false,
         Some("ALTER") if second == Some("SYSTEM") => false,
+        Some("ALTER")
+            if second == Some("TYPE")
+                && words
+                    .windows(2)
+                    .any(|pair| pair[0] == "ADD" && pair[1] == "VALUE") =>
+        {
+            false
+        }
         Some("CREATE" | "DROP" | "ALTER")
             if matches!(second, Some("DATABASE" | "TABLESPACE")) =>
+        {
+            false
+        }
+        Some("CREATE" | "DROP" | "ALTER")
+            if second == Some("RESOURCE") && matches!(third, Some("GROUP" | "QUEUE")) =>
         {
             false
         }
@@ -675,7 +631,12 @@ pub(crate) fn can_wrap_statement_in_timeout_txn(query: &str) -> bool {
         {
             false
         }
-        Some("REINDEX") if matches!(second, Some("DATABASE" | "SYSTEM")) => false,
+        Some("REINDEX")
+            if matches!(second, Some("DATABASE" | "SYSTEM"))
+                || words.iter().any(|w| w == "CONCURRENTLY") =>
+        {
+            false
+        }
         _ => true,
     }
 }
@@ -694,14 +655,15 @@ async fn run_client_query_with_timeout(
 ) -> Result<QueryOutcome, String> {
     let timeout_sql = crate::models::statement_timeout_sql(timeout_secs);
     if in_transaction {
-        if let Some(sql) = timeout_sql {
-            pg_client.batch_execute(&sql).await.map_err(|e| {
-                format!(
-                    "Failed to set statement_timeout: {}",
-                    client::format_pg_error(&e)
-                )
-            })?;
-        }
+        let local_timeout_sql = timeout_sql
+            .as_deref()
+            .unwrap_or("SET LOCAL statement_timeout = DEFAULT");
+        pg_client.batch_execute(local_timeout_sql).await.map_err(|e| {
+            format!(
+                "Failed to set statement_timeout: {}",
+                client::format_pg_error(&e)
+            )
+        })?;
         let run = exec_query_on_client(
             pg_client,
             query,
@@ -2267,7 +2229,6 @@ fn supports_trailing_limit_clause(query: &str) -> bool {
         || (upper.starts_with("WITH") && crate::utils::pagination::can_page_cte(query))
         || upper.starts_with("VALUES")
         || upper.starts_with("TABLE")
-        || upper.starts_with("EXPLAIN")
 }
 
 #[cfg(test)]

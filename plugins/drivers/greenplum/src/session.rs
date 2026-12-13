@@ -207,7 +207,9 @@ pub async fn end_transaction(session_id: &str, statement: &str) -> Result<(), St
         guard.pin_session(pinned.client, false, pinned.has_session_state);
         return Ok(());
     }
-    match pinned.client.batch_execute(statement).await {
+    let exec_result = pinned.client.batch_execute(statement).await;
+    crate::handlers::copy::clear_copy_session_query(session_id);
+    match exec_result {
         Ok(()) => {
             release_client(pinned.client, false, true).await;
             Ok(())

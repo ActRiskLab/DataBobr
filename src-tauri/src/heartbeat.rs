@@ -70,8 +70,8 @@ pub fn is_alive_in_with_age(base: &Path, max_age: Duration) -> bool {
     };
     match SystemTime::now().duration_since(modified) {
         Ok(age) => age <= max_age,
-        // mtime is in the future (clock skew): trust the file.
-        Err(_) => true,
+        // Allow at most 5s of forward clock skew; fail closed on large future timestamps.
+        Err(skew) => skew.duration() <= Duration::from_secs(5),
     }
 }
 

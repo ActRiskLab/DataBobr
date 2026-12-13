@@ -160,7 +160,7 @@ async fn pending_approvals_are_owned_by_an_authorized_web_session() {
         .insert(other_session, HashSet::new());
 
     let pending = PendingApproval {
-        id: "approval-1".to_string(),
+        id: crate::ai_approval::new_approval_id(),
         created_at: "2026-08-22T00:00:00Z".to_string(),
         session_id: "mcp-session".to_string(),
         connection_id: "connection-1".to_string(),

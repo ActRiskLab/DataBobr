@@ -30,6 +30,28 @@ pub fn is_offline_mode() -> bool {
     is_offline_mode_by(std::env::var(OFFLINE_MODE_ENV).ok().as_deref())
 }
 
+/// Returns `true` when outbound registry/package requests to `url` must be
+/// blocked under [`is_offline_mode`]. In unit tests, loopback mock servers
+/// remain reachable while non-loopback targets stay blocked.
+pub(crate) fn is_offline_blocked_url(url: &str) -> bool {
+    if !is_offline_mode() {
+        return false;
+    }
+    #[cfg(test)]
+    {
+        let normalized = url.trim().to_ascii_lowercase();
+        if normalized.starts_with("http://127.0.0.1")
+            || normalized.starts_with("http://localhost")
+            || normalized.starts_with("http://[::1]")
+        {
+            return false;
+        }
+    }
+    #[cfg(not(test))]
+    let _ = url;
+    true
+}
+
 /// Resolved action for a deeplink/install decision, derived from the installed
 /// version vs the target version.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

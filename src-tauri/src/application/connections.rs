@@ -926,6 +926,16 @@ fn merge_and_persist_update_secrets(
     params: &mut ConnectionParams,
     writes: &mut SecretWrites,
 ) -> Result<(), String> {
+    if params.save_in_keychain.is_none() {
+        let has_incoming_secret = crate::persistence::has_non_empty_plaintext_secret(params);
+        params.save_in_keychain = existing.save_in_keychain.or_else(|| {
+            if has_incoming_secret || existing.connection_uri_in_keychain.unwrap_or(false) {
+                Some(true)
+            } else {
+                None
+            }
+        });
+    }
     let keychain = params.save_in_keychain.unwrap_or(false);
     if let Some(uri) = non_empty(params.connection_uri.as_ref()) {
         if !keychain {
@@ -999,6 +1009,11 @@ fn merge_and_persist_update_secrets(
         }
     }
     persist_passwords(runtime, id, params, writes)?;
+    if params.save_in_keychain == Some(false) && existing.save_in_keychain.unwrap_or(false) {
+        for suffix in [DB_SECRET_SUFFIX, SSH_SECRET_SUFFIX, SSH_PASSPHRASE_SUFFIX] {
+            writes.delete(runtime, secret_account(id, suffix))?;
+        }
+    }
     Ok(())
 }
 

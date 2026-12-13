@@ -217,6 +217,7 @@ enum PluginCommand {
 /// running headless or under `--mcp`. Falls back to `Stdio::null()` if the
 /// directory or file cannot be created.
 fn plugin_stderr_stdio(plugin_id: &str) -> std::process::Stdio {
+    const MAX_PLUGIN_LOG_BYTES: u64 = 5 * 1024 * 1024;
     let logs_dir = crate::paths::get_app_data_dir().join("logs");
     if std::fs::create_dir_all(&logs_dir).is_err() {
         return std::process::Stdio::null();
@@ -232,11 +233,20 @@ fn plugin_stderr_stdio(plugin_id: &str) -> std::process::Stdio {
         })
         .collect();
     let log_path = logs_dir.join(format!("plugin-{safe_id}.log"));
-    match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path)
+    if std::fs::metadata(&log_path).is_ok_and(|meta| meta.len() >= MAX_PLUGIN_LOG_BYTES) {
+        let rotated_path = logs_dir.join(format!("plugin-{safe_id}.log.1"));
+        let _ = std::fs::remove_file(&rotated_path);
+        let _ = std::fs::rename(&log_path, &rotated_path);
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(log_path) {
         Ok(file) => std::process::Stdio::from(file),
         Err(_) => std::process::Stdio::null(),
     }

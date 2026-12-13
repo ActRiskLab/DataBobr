@@ -45,10 +45,12 @@ pub fn get_plugins_dir() -> Result<PathBuf, String> {
 /// Plugins directory used by builds before the project dirs were unified under
 /// `tabularis` (the old `com.debba.tabularis` identifier). On Linux this equals
 /// the current directory, so callers must guard against migrating onto itself.
+#[cfg_attr(not(test), allow(dead_code))]
 fn legacy_plugins_dir() -> Option<PathBuf> {
     ProjectDirs::from("com", "debba", "tabularis").map(|pd| pd.data_dir().join("plugins"))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn dir_has_entries(dir: &Path) -> bool {
     fs::read_dir(dir)
         .map(|mut entries| entries.next().is_some())
@@ -59,6 +61,7 @@ fn dir_has_entries(dir: &Path) -> bool {
 /// to move, when the paths are identical (Linux), or when `target` already holds
 /// plugins (never clobber an existing install). Returns the number of folders
 /// moved. Best-effort: per-entry failures are logged and skipped.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn migrate_plugins_between(legacy: &Path, target: &Path) -> usize {
     if legacy == target || !legacy.is_dir() || dir_has_entries(target) {
         return 0;
@@ -97,24 +100,9 @@ pub(crate) fn migrate_plugins_between(legacy: &Path, target: &Path) -> usize {
     moved
 }
 
-/// One-time migration: relocate plugins from the legacy `com.debba.tabularis`
-/// project dir into the unified `tabularis` data dir. Safe to call on every
-/// startup — it only does work the first time after upgrading.
-pub fn migrate_legacy_plugins_dir() {
-    let Some(legacy) = legacy_plugins_dir() else {
-        return;
-    };
-    let target = crate::paths::get_plugins_dir();
-    let moved = migrate_plugins_between(&legacy, &target);
-    if moved > 0 {
-        log::info!(
-            "Migrated {} plugin(s) from legacy directory {:?} to {:?}",
-            moved,
-            legacy,
-            target
-        );
-    }
-}
+/// Disabled in DataBobr: never auto-migrate third-party plugins from upstream
+/// `com.debba.tabularis` data directories into DataBobr's trusted plugin tree.
+pub fn migrate_legacy_plugins_dir() {}
 
 /// Canonical plugin bundle manifest. JSON content. The preferred manifest; the
 /// only fallback is the removable `manifest.json` legacy path in `read_manifest`
@@ -501,9 +489,13 @@ pub fn list_installed() -> Result<Vec<InstalledPluginInfo>, String> {
 }
 
 pub fn list_installed_from(plugins_dir: &Path) -> Vec<InstalledPluginInfo> {
+    list_installed_from_roots(&[plugins_dir.to_path_buf()])
+}
+
+pub fn list_installed_from_roots(roots: &[PathBuf]) -> Vec<InstalledPluginInfo> {
     let mut plugins = Vec::new();
 
-    let Ok(paths) = super::layout::driver_directories(plugins_dir) else {
+    let Ok(paths) = super::layout::driver_directories_in_roots(roots) else {
         return plugins;
     };
     for path in paths {

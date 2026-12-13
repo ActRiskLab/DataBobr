@@ -15,6 +15,9 @@ use crate::rpc::{error_response, ok_response};
 
 pub async fn insert_record(id: Value, params: &Value) -> Value {
     let conn_params = ConnectionParams::from_value(inner_params(params));
+    if conn_params.read_only {
+        return error_response(id, -32603, "Connection is read-only");
+    }
     let table = params.get("table").and_then(Value::as_str).unwrap_or("");
     let schema = params
         .get("schema")
@@ -112,6 +115,9 @@ async fn exec_insert(
 
 pub async fn update_record(id: Value, params: &Value) -> Value {
     let conn_params = ConnectionParams::from_value(inner_params(params));
+    if conn_params.read_only {
+        return error_response(id, -32603, "Connection is read-only");
+    }
     let table = params.get("table").and_then(Value::as_str).unwrap_or("");
     let schema = params
         .get("schema")
@@ -210,6 +216,9 @@ async fn exec_update(
 
 pub async fn delete_record(id: Value, params: &Value) -> Value {
     let conn_params = ConnectionParams::from_value(inner_params(params));
+    if conn_params.read_only {
+        return error_response(id, -32603, "Connection is read-only");
+    }
     let table = params.get("table").and_then(Value::as_str).unwrap_or("");
     let schema = params
         .get("schema")

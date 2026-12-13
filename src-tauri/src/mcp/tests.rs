@@ -548,7 +548,7 @@ fn resolve_mcp_access_mode_enforces_precedence_and_full_access_gate() {
 
     // 1. allow_mcp_full_access: false downgrades FullAccess -> ApproveForMe (connection or global).
     let cfg_no_full = AppConfig {
-        allow_mcp_full_access: false,
+        allow_mcp_full_access: Some(false),
         ..Default::default()
     };
     let full_params = ConnectionParams {
@@ -562,7 +562,7 @@ fn resolve_mcp_access_mode_enforces_precedence_and_full_access_gate() {
 
     let cfg_global_full_blocked = AppConfig {
         mcp_access_mode_default: Some(AccessMode::FullAccess),
-        allow_mcp_full_access: false,
+        allow_mcp_full_access: Some(false),
         ..Default::default()
     };
     assert_eq!(
@@ -577,7 +577,7 @@ fn resolve_mcp_access_mode_enforces_precedence_and_full_access_gate() {
 
     // 2. allow_mcp_full_access: true allows FullAccess unless read_only or readonly cap is set.
     let cfg_allow_full = AppConfig {
-        allow_mcp_full_access: true,
+        allow_mcp_full_access: Some(true),
         ..Default::default()
     };
     assert_eq!(

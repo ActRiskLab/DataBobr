@@ -62,7 +62,7 @@ async fn execute(request: &Value) -> Result<(), String> {
         "empty" => include_str!("database_empty.sql"),
         "truncate" => {
             let server_info = client::get_server_info(&params).await?;
-            truncate_database_sql(server_info.server_version_num)
+            truncate_database_sql(server_info.server_version_num, server_info.is_greenplum)
         }
         "drop" => {
             if uri_targets_database {
@@ -106,14 +106,35 @@ const DATABASE_TRUNCATE_PRE_PG10_SQL: &str = r#"DO $tabularis$
 DECLARE targets text;
 BEGIN
     IF EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-               WHERE c.relkind='f' AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema') THEN
+               WHERE c.relkind='f' AND n.nspname !~ '^pg_' AND n.nspname NOT IN ('information_schema', 'gp_toolkit')) THEN
         RAISE EXCEPTION 'Database contains foreign tables; no data was changed';
     END IF;
     SELECT string_agg(format('%I.%I', n.nspname, c.relname), ', ' ORDER BY n.nspname, c.relname)
     INTO targets
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE c.relkind = 'r'
-      AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema';
+      AND NOT EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid)
+      AND n.nspname !~ '^pg_' AND n.nspname NOT IN ('information_schema', 'gp_toolkit');
+    IF targets IS NOT NULL THEN
+        EXECUTE 'TRUNCATE TABLE ' || targets || ' RESTART IDENTITY';
+    END IF;
+END
+$tabularis$;"#;
+
+const DATABASE_TRUNCATE_GP6_SQL: &str = r#"DO $tabularis$
+DECLARE targets text;
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+               WHERE c.relkind='f' AND n.nspname !~ '^pg_' AND n.nspname NOT IN ('information_schema', 'gp_toolkit')) THEN
+        RAISE EXCEPTION 'Database contains foreign tables; no data was changed';
+    END IF;
+    SELECT string_agg(format('%I.%I', n.nspname, c.relname), ', ' ORDER BY n.nspname, c.relname)
+    INTO targets
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relkind = 'r'
+      AND c.relstorage <> 'x'
+      AND NOT EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid)
+      AND n.nspname !~ '^pg_' AND n.nspname NOT IN ('information_schema', 'gp_toolkit');
     IF targets IS NOT NULL THEN
         EXECUTE 'TRUNCATE TABLE ' || targets || ' RESTART IDENTITY';
     END IF;
@@ -121,11 +142,14 @@ END
 $tabularis$;"#;
 
 /// Version-gate `NOT c.relispartition` (introduced in PostgreSQL 10 / Greenplum 7)
-/// so truncating a Greenplum 6 (PostgreSQL 9.4) database does not fail on
-/// missing `pg_class.relispartition`.
-pub(crate) fn truncate_database_sql(server_version_num: i32) -> &'static str {
+/// and Greenplum 6's `c.relstorage <> 'x'` so truncating a Greenplum 6
+/// (PostgreSQL 9.4) or older PostgreSQL database avoids missing columns,
+/// external tables, child partitions, and `gp_toolkit`.
+pub(crate) fn truncate_database_sql(server_version_num: i32, is_greenplum: bool) -> &'static str {
     if server_version_num >= 100_000 {
         include_str!("database_truncate.sql")
+    } else if is_greenplum {
+        DATABASE_TRUNCATE_GP6_SQL
     } else {
         DATABASE_TRUNCATE_PRE_PG10_SQL
     }
@@ -136,15 +160,27 @@ mod tests {
     use super::truncate_database_sql;
 
     #[test]
-    fn truncate_sql_gates_relispartition_to_pg10_plus() {
-        let gp6 = truncate_database_sql(90_426);
+    fn truncate_sql_gates_relispartition_and_gp6_relstorage() {
+        let gp6 = truncate_database_sql(90_426, true);
         assert!(!gp6.contains("relispartition"));
         assert!(gp6.contains("c.relkind = 'r'"));
+        assert!(gp6.contains("c.relstorage <> 'x'"));
+        assert!(gp6.contains("gp_toolkit"));
+        assert!(gp6.contains("pg_inherits"));
 
-        let pg10 = truncate_database_sql(100_000);
+        let pg9 = truncate_database_sql(90_600, false);
+        assert!(!pg9.contains("relispartition"));
+        assert!(!pg9.contains("relstorage"));
+        assert!(pg9.contains("gp_toolkit"));
+        assert!(pg9.contains("pg_inherits"));
+
+        let pg10 = truncate_database_sql(100_000, false);
         assert!(pg10.contains("NOT c.relispartition"));
+        assert!(pg10.contains("gp_toolkit"));
+        assert!(pg10.contains("pg_inherits"));
 
-        let gp7 = truncate_database_sql(120_012);
+        let gp7 = truncate_database_sql(120_012, true);
         assert!(gp7.contains("NOT c.relispartition"));
+        assert!(gp7.contains("gp_toolkit"));
     }
 }

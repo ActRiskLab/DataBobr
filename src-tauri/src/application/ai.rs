@@ -393,6 +393,9 @@ async fn decide_pending_approval(
             "Invalid decision '{decision}': expected 'approve' or 'deny'"
         ));
     }
+    if uuid::Uuid::parse_str(&approval_id).is_err() {
+        return Err(format!("Invalid approval id '{approval_id}': expected UUID"));
+    }
 
     let config_dir = runtime.paths.config_dir().to_path_buf();
     let pending_id = approval_id.clone();

@@ -74,6 +74,20 @@ fn ensure_dir(base: &Path) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+fn validated_approval_id(id: &str) -> Result<&str, String> {
+    uuid::Uuid::parse_str(id)
+        .map_err(|_| format!("Invalid approval id '{id}': expected UUID"))?;
+    Ok(id)
+}
+
+fn atomic_write_json(dir: &Path, path: &Path, content: &str) -> Result<(), String> {
+    let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    std::io::Write::write_all(&mut temp, content.as_bytes()).map_err(|e| e.to_string())?;
+    let _ = temp.as_file().sync_all();
+    temp.persist(path).map_err(|e| e.error.to_string())?;
+    Ok(())
+}
+
 fn pending_file(base: &Path, id: &str) -> PathBuf {
     approvals_dir(base).join(format!("{}.pending.json", id))
 }
@@ -87,14 +101,16 @@ fn decision_file(base: &Path, id: &str) -> PathBuf {
 // ---------------------------------------------------------------------------
 
 pub fn write_pending_in(base: &Path, req: &PendingApproval) -> Result<PathBuf, String> {
+    let id = validated_approval_id(&req.id)?;
     let dir = ensure_dir(base)?;
-    let path = dir.join(format!("{}.pending.json", req.id));
+    let path = dir.join(format!("{id}.pending.json"));
     let content = serde_json::to_string_pretty(req).map_err(|e| e.to_string())?;
-    fs::write(&path, content).map_err(|e| e.to_string())?;
+    atomic_write_json(&dir, &path, &content)?;
     Ok(path)
 }
 
 pub fn read_pending_in(base: &Path, id: &str) -> Result<Option<PendingApproval>, String> {
+    let id = validated_approval_id(id)?;
     let path = pending_file(base, id);
     if !path.exists() {
         return Ok(None);
@@ -137,13 +153,15 @@ pub fn list_pending_in(base: &Path) -> Result<Vec<PendingApproval>, String> {
 }
 
 pub fn write_decision_in(base: &Path, decision: &ApprovalDecision) -> Result<(), String> {
-    ensure_dir(base)?;
-    let path = decision_file(base, &decision.approval_id);
+    let id = validated_approval_id(&decision.approval_id)?;
+    let dir = ensure_dir(base)?;
+    let path = decision_file(base, id);
     let content = serde_json::to_string_pretty(decision).map_err(|e| e.to_string())?;
-    fs::write(&path, content).map_err(|e| e.to_string())
+    atomic_write_json(&dir, &path, &content)
 }
 
 pub fn read_decision_in(base: &Path, id: &str) -> Result<Option<ApprovalDecision>, String> {
+    let id = validated_approval_id(id)?;
     let path = decision_file(base, id);
     if !path.exists() {
         return Ok(None);

@@ -66,6 +66,9 @@ pub async fn open_connection_window(
         .build()
         .map_err(|e| format!("Failed to create connection window: {}", e))?;
 
+    #[cfg(windows)]
+    crate::transport::desktop::windows_rdp::install_session_repaint_hook(&window);
+
     // A dedicated connection window owns its connection: when it closes, tear
     // down the backend pool so the connection doesn't leak. The main window no
     // longer references this connection (it was detached on the frontend), so

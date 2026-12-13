@@ -54,6 +54,9 @@ pub async fn routine_create_template(id: Value, params: &Value) -> Value {
 
 pub async fn drop_routine(id: Value, params: &Value) -> Value {
     let conn_params = ConnectionParams::from_value(inner_params(params));
+    if conn_params.read_only {
+        return error_response(id, -32603, "Connection is read-only");
+    }
     let routine_name = params
         .get("routine_name")
         .and_then(Value::as_str)

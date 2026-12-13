@@ -1044,9 +1044,16 @@ fn persist_ssh_input(
     runtime: &RuntimeContext,
     id: String,
     name: String,
-    ssh: SshConnectionInput,
+    mut ssh: SshConnectionInput,
     previous: Option<&SshConnection>,
 ) -> Result<SshConnection, String> {
+    if ssh.save_in_keychain.is_none() {
+        let has_secret = ssh.password.as_deref().is_some_and(|v| !v.is_empty())
+            || ssh.key_passphrase.as_deref().is_some_and(|v| !v.is_empty());
+        if has_secret || previous.and_then(|p| p.save_in_keychain).unwrap_or(false) {
+            ssh.save_in_keychain = Some(true);
+        }
+    }
     let keychain = ssh.save_in_keychain.unwrap_or(false);
     let plaintext_password = (!keychain)
         .then(|| {

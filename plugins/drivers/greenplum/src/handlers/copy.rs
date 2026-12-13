@@ -29,7 +29,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 
 use crate::extract::extract_value_lossless;
-use crate::handlers::query::{apply_search_path_local, returns_result_set};
+use crate::handlers::query::{apply_search_path_local, leading_keywords};
 use crate::models::{inner_params, ConnectionParams};
 use crate::session;
 use crate::utils::pagination::{build_paginated_query, trim_statement_end};
@@ -53,10 +53,23 @@ fn copy_session_queries() -> &'static Mutex<HashMap<String, CopySession>> {
     QUERIES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn lock_copy_sessions() -> std::sync::MutexGuard<'static, HashMap<String, CopySession>> {
+    copy_session_queries()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 /// Clear the stored query for a copy session. Called by `release_session`
 /// when the host releases the session (#220 item 5).
 pub fn clear_copy_session_query(session_id: &str) {
-    copy_session_queries().lock().unwrap().remove(session_id);
+    lock_copy_sessions().remove(session_id);
+}
+
+fn is_copy_readable_query(query: &str) -> bool {
+    matches!(
+        leading_keywords(query, 1).first().map(String::as_str),
+        Some("SELECT" | "WITH" | "VALUES" | "TABLE")
+    )
 }
 
 /// Pins the server's text output format for the read, so values don't depend
@@ -297,7 +310,7 @@ async fn run_read_rows(
 ) -> Result<Value, String> {
     // A copy reads a result set; a non-result-set statement is a caller error
     // (the host builds `SELECT ... FROM table`, but guard anyway).
-    if !returns_result_set(query) {
+    if !is_copy_readable_query(query) {
         return Err(
             "read_rows: query must be a SELECT/WITH/VALUES/TABLE result-set statement".into(),
         );
@@ -423,12 +436,14 @@ async fn run_snapshot(
         }
         Some(p) => {
             cancel_guard.attach(&p.client, conn_params.clone());
-            p.client.batch_execute(BEGIN_SNAPSHOT).await.map_err(|e| {
-                format!(
+            if let Err(e) = p.client.batch_execute(BEGIN_SNAPSHOT).await {
+                drop(cancel_guard);
+                session::release_client(p.client, false, pinned_has_session_state).await;
+                return Err(format!(
                     "read_rows: BEGIN snapshot failed: {}",
                     client::format_pg_error(&e)
-                )
-            })?;
+                ));
+            }
             p.client
         }
         None => {
@@ -459,20 +474,26 @@ async fn run_snapshot(
     // return the old cursor's rows with the old cursor's columns — reject it
     // (#220 item 5).
     if !needs_declare {
-        let mismatch = copy_session_queries()
-            .lock()
-            .unwrap()
-            .get(&session_id)
-            .is_some_and(|stored| stored.query != query);
-        if mismatch {
+        let mismatch_or_missing = {
+            let map = lock_copy_sessions();
+            match map.get(&session_id) {
+                Some(stored) if stored.query != query => Some(format!(
+                    "read_rows: query mismatch for session '{session_id}': \
+                     a cursor is already open for a different query; \
+                     call release_session first"
+                )),
+                Some(_) => None,
+                None => Some(format!(
+                    "read_rows: session '{session_id}' already has an open non-copy transaction; \
+                     call release_session first"
+                )),
+            }
+        };
+        if let Some(err_msg) = mismatch_or_missing {
             drop(cancel_guard);
             clear_copy_session_query(&session_id);
-            cleanup_on_error(&pg_client, true).await;
-            return Err(format!(
-                "read_rows: query mismatch for session '{session_id}': \
-                 a cursor is already open for a different query; \
-                 call release_session first"
-            ));
+            session::release_client(pg_client, true, pinned_has_session_state).await;
+            return Err(err_msg);
         }
     }
     // `schema` (SET LOCAL search_path) must run before DECLARE so the query
@@ -518,7 +539,7 @@ async fn run_snapshot(
             // different query is rejected instead of silently returning the old
             // cursor's rows (#220 item 5).
             Ok(columns) => {
-                copy_session_queries().lock().unwrap().insert(
+                lock_copy_sessions().insert(
                     session_id.clone(),
                     CopySession {
                         query: query.to_string(),
@@ -534,14 +555,14 @@ async fn run_snapshot(
                 // action would fire pg_cancel_backend at this connection).
                 drop(cancel_guard);
                 clear_copy_session_query(&session_id);
-                cleanup_on_error(&pg_client, true).await;
+                session::release_client(pg_client, true, pinned_has_session_state).await;
                 return Err(e);
             }
         }
     }
 
     let (columns, is_greenplum, mut pending_rows) = {
-        let mut map = copy_session_queries().lock().unwrap();
+        let mut map = lock_copy_sessions();
         match map.get_mut(&session_id) {
             Some(s) => (
                 s.columns.clone(),
@@ -568,7 +589,7 @@ async fn run_snapshot(
     match fetch_res {
         Ok(result) => {
             if is_greenplum {
-                if let Some(s) = copy_session_queries().lock().unwrap().get_mut(&session_id) {
+                if let Some(s) = lock_copy_sessions().get_mut(&session_id) {
                     s.pending_rows = pending_rows;
                 }
             }
@@ -581,7 +602,7 @@ async fn run_snapshot(
             // interrupt the ROLLBACK (#214 review finding).
             drop(cancel_guard);
             clear_copy_session_query(&session_id);
-            cleanup_on_error(&pg_client, true).await;
+            session::release_client(pg_client, true, pinned_has_session_state).await;
             Err(e)
         }
     }
@@ -756,14 +777,19 @@ async fn fetch_cursor_forward_only(
         result_rows.push(row_json);
     }
 
-    if !budget_hit && result_rows.len() < page_size as usize {
+    const FORWARD_FETCH_CHUNK: usize = 1000;
+    let mut cursor_exhausted = false;
+
+    while !budget_hit && result_rows.len() < page_size as usize {
         let remaining = page_size as usize - result_rows.len();
-        let fetch = format!("FETCH FORWARD {remaining} FROM {cursor}");
+        let chunk_size = remaining.min(FORWARD_FETCH_CHUNK);
+        let fetch = format!("FETCH FORWARD {chunk_size} FROM {cursor}");
         let rows = pg_client
             .query_typed(&fetch, &[])
             .await
             .map_err(|e| format!("read_rows: FETCH failed: {}", client::format_pg_error(&e)))?;
 
+        let fetched_len = rows.len();
         for row in &rows {
             let values: Vec<Value> = (0..row.columns().len())
                 .map(|i| extract_value_lossless(row, i))
@@ -780,10 +806,15 @@ async fn fetch_cursor_forward_only(
                 result_rows.push(row_json);
             }
         }
+
+        if fetched_len < chunk_size {
+            cursor_exhausted = true;
+            break;
+        }
     }
 
-    let has_more =
-        !pending_rows.is_empty() || (!budget_hit && result_rows.len() >= page_size as usize);
+    let has_more = !pending_rows.is_empty()
+        || (!cursor_exhausted && (budget_hit || result_rows.len() >= page_size as usize));
 
     Ok(json!({
         "columns": columns,
@@ -794,25 +825,6 @@ async fn fetch_cursor_forward_only(
     }))
 }
 
-/// On any error when a transaction is open: ROLLBACK so the connection
-/// returns to the pool clean (the caller owns the `PgClient` and drops it on
-/// the `Err` path, which returns the `deadpool::Object` to the pool). Do NOT
-/// re-pin — a failed statement leaves the transaction aborted, and re-pinning
-/// would strand the 25P02 cascade for the next page.
-///
-/// `txn_is_open` is true both when this call opened the BEGIN (first page) and
-/// when the connection was reused with an already-open transaction from a
-/// prior page. `RecyclingMethod::Fast` resets nothing, so ROLLBACK is
-/// mandatory whenever a transaction is open — otherwise the next borrower
-/// inherits an aborted transaction.
-async fn cleanup_on_error(pg_client: &PgClient, txn_is_open: bool) {
-    if txn_is_open {
-        // ROLLBACK is the one command the server still accepts in an aborted
-        // transaction. Ignore failure — the `Object` drop discards a broken
-        // connection anyway.
-        let _ = pg_client.batch_execute("ROLLBACK").await;
-    }
-}
 
 /// Run the paginated query on `pg_client` and extract lossless rows. The
 /// `+1` row probe (page_size + 1, set by `build_paginated_query`) determines
@@ -878,6 +890,9 @@ const MAX_PLACEHOLDERS_PER_STMT: usize = 32_000;
 /// none of its rows.
 pub async fn insert_records(id: Value, params: &Value) -> Value {
     let conn_params = ConnectionParams::from_value(inner_params(params));
+    if conn_params.read_only {
+        return crate::rpc::error_response(id, -32603, "Connection is read-only");
+    }
     let table = params.get("table").and_then(Value::as_str).unwrap_or("");
     if table.is_empty() {
         return crate::rpc::error_response(id, -32602, "insert_records: 'table' is required");

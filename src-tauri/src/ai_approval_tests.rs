@@ -44,22 +44,25 @@ mod tests {
     #[test]
     fn pending_roundtrip() {
         let tmp = TempDir::new().unwrap();
-        let p = make_pending("p1");
+        let id = new_approval_id();
+        let p = make_pending(&id);
         write_pending_in(tmp.path(), &p).unwrap();
-        let read = read_pending_in(tmp.path(), "p1").unwrap();
+        let read = read_pending_in(tmp.path(), &id).unwrap();
         assert_eq!(read.unwrap(), p);
     }
 
     #[test]
     fn list_pending_returns_only_undecided() {
         let tmp = TempDir::new().unwrap();
-        write_pending_in(tmp.path(), &make_pending("a")).unwrap();
-        write_pending_in(tmp.path(), &make_pending("b")).unwrap();
+        let id_a = new_approval_id();
+        let id_b = new_approval_id();
+        write_pending_in(tmp.path(), &make_pending(&id_a)).unwrap();
+        write_pending_in(tmp.path(), &make_pending(&id_b)).unwrap();
         // Mark `b` as decided.
-        write_decision_in(tmp.path(), &make_decision("b", "approve")).unwrap();
+        write_decision_in(tmp.path(), &make_decision(&id_b, "approve")).unwrap();
         let list = list_pending_in(tmp.path()).unwrap();
         assert_eq!(list.len(), 1);
-        assert_eq!(list[0].id, "a");
+        assert_eq!(list[0].id, id_a);
     }
 
     #[test]
@@ -72,23 +75,49 @@ mod tests {
     #[test]
     fn list_pending_orders_by_created_at() {
         let tmp = TempDir::new().unwrap();
-        let mut a = make_pending("a");
+        let id_a = new_approval_id();
+        let id_b = new_approval_id();
+        let mut a = make_pending(&id_a);
         a.created_at = "2026-04-24T10:00:01Z".into();
-        let mut b = make_pending("b");
+        let mut b = make_pending(&id_b);
         b.created_at = "2026-04-24T10:00:00Z".into();
         write_pending_in(tmp.path(), &a).unwrap();
         write_pending_in(tmp.path(), &b).unwrap();
         let list = list_pending_in(tmp.path()).unwrap();
-        assert_eq!(list[0].id, "b");
-        assert_eq!(list[1].id, "a");
+        assert_eq!(list[0].id, id_b);
+        assert_eq!(list[1].id, id_a);
     }
 
     #[test]
     fn read_decision_roundtrip() {
         let tmp = TempDir::new().unwrap();
-        let d = make_decision("xyz", "deny");
+        let id = new_approval_id();
+        let d = make_decision(&id, "deny");
         write_decision_in(tmp.path(), &d).unwrap();
-        assert_eq!(read_decision_in(tmp.path(), "xyz").unwrap(), Some(d));
+        assert_eq!(read_decision_in(tmp.path(), &id).unwrap(), Some(d));
+    }
+
+    #[test]
+    fn rejects_invalid_and_traversal_approval_ids() {
+        let tmp = TempDir::new().unwrap();
+        for invalid_id in ["../escape", "foo/bar", "not-a-uuid"] {
+            assert!(
+                write_pending_in(tmp.path(), &make_pending(invalid_id)).is_err(),
+                "expected write_pending_in to reject {invalid_id:?}"
+            );
+            assert!(
+                read_pending_in(tmp.path(), invalid_id).is_err(),
+                "expected read_pending_in to reject {invalid_id:?}"
+            );
+            assert!(
+                write_decision_in(tmp.path(), &make_decision(invalid_id, "approve")).is_err(),
+                "expected write_decision_in to reject {invalid_id:?}"
+            );
+            assert!(
+                read_decision_in(tmp.path(), invalid_id).is_err(),
+                "expected read_decision_in to reject {invalid_id:?}"
+            );
+        }
     }
 
     // Polling --------------------------------------------------------------
@@ -96,36 +125,40 @@ mod tests {
     #[tokio::test]
     async fn poll_returns_immediate_decision() {
         let tmp = TempDir::new().unwrap();
-        write_pending_in(tmp.path(), &make_pending("imm")).unwrap();
-        write_decision_in(tmp.path(), &make_decision("imm", "approve")).unwrap();
-        let res = poll_decision_in(tmp.path(), "imm", 5, 50).await.unwrap();
+        let id = new_approval_id();
+        write_pending_in(tmp.path(), &make_pending(&id)).unwrap();
+        write_decision_in(tmp.path(), &make_decision(&id, "approve")).unwrap();
+        let res = poll_decision_in(tmp.path(), &id, 5, 50).await.unwrap();
         assert_eq!(res.unwrap().decision, "approve");
         // Cleanup wipes both files.
-        assert!(read_decision_in(tmp.path(), "imm").unwrap().is_none());
-        assert!(read_pending_in(tmp.path(), "imm").unwrap().is_none());
+        assert!(read_decision_in(tmp.path(), &id).unwrap().is_none());
+        assert!(read_pending_in(tmp.path(), &id).unwrap().is_none());
     }
 
     #[tokio::test]
     async fn poll_returns_decision_after_delay() {
         let tmp = TempDir::new().unwrap();
-        write_pending_in(tmp.path(), &make_pending("late")).unwrap();
+        let id = new_approval_id();
+        write_pending_in(tmp.path(), &make_pending(&id)).unwrap();
         let dir = tmp.path().to_path_buf();
+        let decision_id = id.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(150)).await;
-            write_decision_in(&dir, &make_decision("late", "approve")).unwrap();
+            write_decision_in(&dir, &make_decision(&decision_id, "approve")).unwrap();
         });
-        let res = poll_decision_in(tmp.path(), "late", 5, 50).await.unwrap();
+        let res = poll_decision_in(tmp.path(), &id, 5, 50).await.unwrap();
         assert!(res.is_some());
     }
 
     #[tokio::test]
     async fn poll_times_out_returning_none() {
         let tmp = TempDir::new().unwrap();
-        write_pending_in(tmp.path(), &make_pending("never")).unwrap();
-        let res = poll_decision_in(tmp.path(), "never", 1, 50).await.unwrap();
+        let id = new_approval_id();
+        write_pending_in(tmp.path(), &make_pending(&id)).unwrap();
+        let res = poll_decision_in(tmp.path(), &id, 1, 50).await.unwrap();
         assert!(res.is_none());
         // Pending file should be cleaned up on timeout to avoid leaks.
-        assert!(read_pending_in(tmp.path(), "never").unwrap().is_none());
+        assert!(read_pending_in(tmp.path(), &id).unwrap().is_none());
     }
 
     // Liveness-aware polling ----------------------------------------------
@@ -133,9 +166,10 @@ mod tests {
     #[tokio::test]
     async fn liveness_poll_returns_decision_when_alive() {
         let tmp = TempDir::new().unwrap();
-        write_pending_in(tmp.path(), &make_pending("ok")).unwrap();
-        write_decision_in(tmp.path(), &make_decision("ok", "approve")).unwrap();
-        let outcome = poll_decision_with_liveness_in(tmp.path(), "ok", 5, 50, || true)
+        let id = new_approval_id();
+        write_pending_in(tmp.path(), &make_pending(&id)).unwrap();
+        write_decision_in(tmp.path(), &make_decision(&id, "approve")).unwrap();
+        let outcome = poll_decision_with_liveness_in(tmp.path(), &id, 5, 50, || true)
             .await
             .unwrap();
         match outcome {
@@ -147,22 +181,24 @@ mod tests {
     #[tokio::test]
     async fn liveness_poll_exits_early_when_host_dead_before_start() {
         let tmp = TempDir::new().unwrap();
-        write_pending_in(tmp.path(), &make_pending("dead")).unwrap();
+        let id = new_approval_id();
+        write_pending_in(tmp.path(), &make_pending(&id)).unwrap();
         // 60s timeout, but liveness=false → should return almost instantly.
         let start = std::time::Instant::now();
-        let outcome = poll_decision_with_liveness_in(tmp.path(), "dead", 60, 50, || false)
+        let outcome = poll_decision_with_liveness_in(tmp.path(), &id, 60, 50, || false)
             .await
             .unwrap();
         assert!(start.elapsed() < Duration::from_secs(1));
         assert_eq!(outcome, PollOutcome::HostUnavailable);
         // Pending file should be cleaned up to avoid leaks.
-        assert!(read_pending_in(tmp.path(), "dead").unwrap().is_none());
+        assert!(read_pending_in(tmp.path(), &id).unwrap().is_none());
     }
 
     #[tokio::test]
     async fn liveness_poll_exits_early_when_host_dies_mid_flight() {
         let tmp = TempDir::new().unwrap();
-        write_pending_in(tmp.path(), &make_pending("flip")).unwrap();
+        let id = new_approval_id();
+        write_pending_in(tmp.path(), &make_pending(&id)).unwrap();
         let alive = Arc::new(AtomicBool::new(true));
         let alive_for_flipper = alive.clone();
         tokio::spawn(async move {
@@ -171,7 +207,7 @@ mod tests {
         });
         let alive_for_check = alive.clone();
         let start = std::time::Instant::now();
-        let outcome = poll_decision_with_liveness_in(tmp.path(), "flip", 60, 50, move || {
+        let outcome = poll_decision_with_liveness_in(tmp.path(), &id, 60, 50, move || {
             alive_for_check.load(Ordering::SeqCst)
         })
         .await
@@ -183,8 +219,9 @@ mod tests {
     #[tokio::test]
     async fn liveness_poll_times_out_when_alive_but_no_decision() {
         let tmp = TempDir::new().unwrap();
-        write_pending_in(tmp.path(), &make_pending("slow")).unwrap();
-        let outcome = poll_decision_with_liveness_in(tmp.path(), "slow", 1, 50, || true)
+        let id = new_approval_id();
+        write_pending_in(tmp.path(), &make_pending(&id)).unwrap();
+        let outcome = poll_decision_with_liveness_in(tmp.path(), &id, 1, 50, || true)
             .await
             .unwrap();
         assert_eq!(outcome, PollOutcome::TimedOut);
@@ -208,19 +245,20 @@ mod tests {
 
     #[test]
     fn pending_without_database_omits_the_field() {
-        let json = serde_json::to_value(make_pending("a")).unwrap();
+        let json = serde_json::to_value(make_pending(&new_approval_id())).unwrap();
         assert!(json.get("database").is_none());
     }
 
     #[test]
     fn pending_round_trips_a_target_database() {
         let tmp = TempDir::new().unwrap();
+        let id = new_approval_id();
         let pending = PendingApproval {
             database: Some("analytics".to_string()),
-            ..make_pending("db")
+            ..make_pending(&id)
         };
         write_pending_in(tmp.path(), &pending).unwrap();
-        let read = read_pending_in(tmp.path(), "db").unwrap().unwrap();
+        let read = read_pending_in(tmp.path(), &id).unwrap().unwrap();
         assert_eq!(read.database.as_deref(), Some("analytics"));
     }
 
@@ -229,7 +267,8 @@ mod tests {
     #[test]
     fn cleanup_removes_old_files_only() {
         let tmp = TempDir::new().unwrap();
-        write_pending_in(tmp.path(), &make_pending("recent")).unwrap();
+        let recent_id = new_approval_id();
+        write_pending_in(tmp.path(), &make_pending(&recent_id)).unwrap();
         // Touch a fake old file with stale mtime by lowering it manually.
         let dir = tmp.path().join("pending_approvals");
         let stale_path = dir.join("stale.pending.json");
@@ -242,6 +281,6 @@ mod tests {
         let deleted = cleanup_expired_in(tmp.path(), 60).unwrap();
         assert_eq!(deleted, 1);
         assert!(!stale_path.exists());
-        assert!(read_pending_in(tmp.path(), "recent").unwrap().is_some());
+        assert!(read_pending_in(tmp.path(), &recent_id).unwrap().is_some());
     }
 }

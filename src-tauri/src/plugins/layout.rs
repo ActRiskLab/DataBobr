@@ -127,7 +127,6 @@ pub(crate) fn driver_directories_in_roots(roots: &[PathBuf]) -> Result<Vec<PathB
 }
 
 /// Resolve a driver by `id` across multiple roots in precedence order.
-#[allow(dead_code)]
 pub(crate) fn resolve_driver_in_roots(roots: &[PathBuf], id: &str) -> Result<PathBuf, String> {
     validate_driver_id(id)?;
     driver_directories_in_roots(roots)?

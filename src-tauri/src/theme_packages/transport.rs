@@ -15,6 +15,12 @@ pub(super) async fn install_registry_package(
     version: Option<&str>,
     host_version: &str,
 ) -> Result<ThemeCommit, String> {
+    if crate::plugins::registry::is_offline_blocked_url(base) {
+        return Err(format!(
+            "Offline mode is enabled ({}=true); remote theme download blocked",
+            crate::plugins::registry::OFFLINE_MODE_ENV
+        ));
+    }
     lifecycle::validate_package_name(package_name)?;
     let key = registry_key(base)?;
     if key != expected_registry_key {

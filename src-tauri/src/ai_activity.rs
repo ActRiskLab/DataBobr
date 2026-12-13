@@ -22,13 +22,14 @@ use crate::drivers::sql_syntax::SqlSyntax;
 use crate::paths::get_app_config_dir;
 
 use sqlparser::ast::{
-    AlterTableOperation, Assignment, CreateTable, Delete, Distinct, Expr, FromTable, Function,
-    FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, GroupByExpr,
-    HavingBound, Insert, JoinConstraint, JoinOperator, JsonPathElem, ListAggOnOverflow,
-    MergeAction, MergeClause, MergeInsertKind, ObjectName, ObjectType, OnInsert, PivotValueSource,
-    Query, Select, SelectItem, SetExpr, ShowStatementFilter, ShowStatementFilterPosition,
-    ShowStatementOptions, Statement, Subscript, TableFactor, TableWithJoins, TopQuantity,
-    UtilityOption, WindowType,
+    AlterColumnOperation, AlterTableOperation, Assignment, ColumnDef, ColumnOption, CreateTable,
+    Delete, Distinct, Expr, FromTable, Function, FunctionArg, FunctionArgExpr,
+    FunctionArgumentClause, FunctionArguments, GroupByExpr, HavingBound, Insert, JoinConstraint,
+    JoinOperator, JsonPathElem, ListAggOnOverflow, MergeAction, MergeClause, MergeInsertKind,
+    NamedWindowExpr, ObjectName, ObjectType, OnInsert, PivotValueSource, Query, Select,
+    SelectItem, SetExpr, ShowStatementFilter, ShowStatementFilterPosition, ShowStatementOptions,
+    Statement, Subscript, TableConstraint, TableFactor, TableWithJoins, TopQuantity,
+    UtilityOption, WindowFrameBound, WindowSpec, WindowType,
 };
 use sqlparser::dialect::{
     BigQueryDialect, GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect,
@@ -661,6 +662,27 @@ const SIDE_EFFECT_FUNCTIONS: &[&str] = &[
     "DBLINK_CONNECT",
     "DBLINK_CONNECT_U",
     "DBLINK_SEND_QUERY",
+    "SET_CONFIG",
+    "PG_SLEEP",
+    "PG_NOTIFY",
+    "PG_ADVISORY_LOCK",
+    "PG_ADVISORY_LOCK_SHARED",
+    "PG_TRY_ADVISORY_LOCK",
+    "PG_TRY_ADVISORY_LOCK_SHARED",
+    "PG_ADVISORY_XACT_LOCK",
+    "PG_ADVISORY_XACT_LOCK_SHARED",
+    "PG_TRY_ADVISORY_XACT_LOCK",
+    "PG_TRY_ADVISORY_XACT_LOCK_SHARED",
+    "PG_ADVISORY_UNLOCK",
+    "PG_ADVISORY_UNLOCK_SHARED",
+    "PG_ADVISORY_UNLOCK_ALL",
+    "PG_STAT_RESET",
+    "PG_STAT_RESET_SHARED",
+    "PG_STAT_RESET_SINGLE_TABLE_COUNTERS",
+    "PG_STAT_RESET_SINGLE_FUNCTION_COUNTERS",
+    "PG_FILE_WRITE",
+    "PG_FILE_RENAME",
+    "PG_FILE_UNLINK",
     "QUERY_TO_XML",
     "QUERY_TO_XMLSCHEMA",
     "QUERY_TO_XML_AND_XMLSCHEMA",
@@ -668,12 +690,21 @@ const SIDE_EFFECT_FUNCTIONS: &[&str] = &[
     "TABLE_TO_XMLSCHEMA",
     "CURSOR_TO_XML",
     "CURSOR_TO_XMLSCHEMA",
+    "OPENQUERY",
     "XP_CMDSHELL",
     "SP_OACREATE",
+    "SP_OAMETHOD",
+    "SP_OAGETPROPERTY",
+    "SP_OASETPROPERTY",
+    "SP_OADESTROY",
     "OPENROWSET",
     "OPENDATASOURCE",
     "SETVAL",
     "NEXTVAL",
+    "CURRVAL",
+    "GET_LOCK",
+    "RELEASE_LOCK",
+    "BENCHMARK",
     "WRITEFILE",
     "LOAD_FILE",
     "SYS_EXEC",
@@ -1793,6 +1824,12 @@ fn select_has_unsafe_read(select: &Select) -> bool {
     {
         return true;
     }
+    if select.named_window.iter().any(|nw| match &nw.1 {
+        NamedWindowExpr::NamedWindow(_) => false,
+        NamedWindowExpr::WindowSpec(spec) => window_spec_has_unsafe_read(spec),
+    }) {
+        return true;
+    }
     if let Some(cb) = &select.connect_by {
         if expr_has_unsafe_read(&cb.condition)
             || cb.relationships.iter().any(expr_has_unsafe_read)
@@ -1923,6 +1960,28 @@ fn is_side_effect_function_name(name: &ObjectName) -> bool {
     SIDE_EFFECT_FUNCTIONS.contains(&upper.as_str())
 }
 
+fn window_spec_has_unsafe_read(spec: &WindowSpec) -> bool {
+    if spec.partition_by.iter().any(expr_has_unsafe_read)
+        || spec.order_by.iter().any(|o| expr_has_unsafe_read(&o.expr))
+    {
+        return true;
+    }
+    if let Some(frame) = &spec.window_frame {
+        let bound_unsafe = |bound: &WindowFrameBound| match bound {
+            WindowFrameBound::CurrentRow => false,
+            WindowFrameBound::Preceding(expr) | WindowFrameBound::Following(expr) => {
+                expr.as_deref().is_some_and(expr_has_unsafe_read)
+            }
+        };
+        if bound_unsafe(&frame.start_bound)
+            || frame.end_bound.as_ref().is_some_and(bound_unsafe)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn function_has_unsafe_read(func: &Function) -> bool {
     if is_side_effect_function_name(&func.name) {
         return true;
@@ -1936,9 +1995,7 @@ fn function_has_unsafe_read(func: &Function) -> bool {
         return true;
     }
     if let Some(WindowType::WindowSpec(spec)) = &func.over {
-        if spec.partition_by.iter().any(expr_has_unsafe_read)
-            || spec.order_by.iter().any(|o| expr_has_unsafe_read(&o.expr))
-        {
+        if window_spec_has_unsafe_read(spec) {
             return true;
         }
     }
@@ -2149,7 +2206,7 @@ fn expr_has_unsafe_read(expr: &Expr) -> bool {
     }
 }
 
-fn parse_sql_dialect_str(dialect: &str) -> Option<SqlDialect> {
+pub(crate) fn parse_sql_dialect_str(dialect: &str) -> Option<SqlDialect> {
     match dialect.trim().to_ascii_lowercase().as_str() {
         "postgres" | "postgresql" | "pg" | "greenplum" | "gp" | "redshift" | "cockroachdb" => {
             Some(SqlDialect::Postgres)
@@ -2180,10 +2237,59 @@ fn schema_matches_allowed(schema: &str, allowed_schemas: &[String]) -> bool {
 }
 
 fn is_mssql_local_temp_ident(ident: &str, sql_dialect: Option<SqlDialect>) -> bool {
-    matches!(sql_dialect, None | Some(SqlDialect::Mssql) | Some(SqlDialect::Generic))
+    matches!(sql_dialect, Some(SqlDialect::Mssql))
         && ident.starts_with('#')
         && !ident.starts_with("##")
         && ident.len() > 1
+}
+
+fn is_pg_temp_ident(ident: &sqlparser::ast::Ident, sql_dialect: Option<SqlDialect>) -> bool {
+    matches!(sql_dialect, Some(SqlDialect::Postgres))
+        && ident.value.eq_ignore_ascii_case("pg_temp")
+        // In PostgreSQL, quoted `"PG_TEMP"` is an ordinary uppercase schema, not the temp schema.
+        && (ident.quote_style.is_none() || ident.value == "pg_temp")
+}
+
+fn column_option_has_unsafe_read(opt: &ColumnOption) -> bool {
+    match opt {
+        ColumnOption::Default(expr)
+        | ColumnOption::Materialized(expr)
+        | ColumnOption::Alias(expr)
+        | ColumnOption::Check(expr)
+        | ColumnOption::OnUpdate(expr) => expr_has_unsafe_read(expr),
+        ColumnOption::Ephemeral(expr) => expr.as_ref().is_some_and(expr_has_unsafe_read),
+        ColumnOption::Generated {
+            generation_expr, ..
+        } => generation_expr.as_ref().is_some_and(expr_has_unsafe_read),
+        ColumnOption::Null
+        | ColumnOption::NotNull
+        | ColumnOption::Unique { .. }
+        | ColumnOption::ForeignKey { .. }
+        | ColumnOption::DialectSpecific(_)
+        | ColumnOption::CharacterSet(_)
+        | ColumnOption::Comment(_)
+        | ColumnOption::Options(_)
+        | ColumnOption::Identity(_)
+        | ColumnOption::OnConflict(_) => false,
+        ColumnOption::Policy(_) | ColumnOption::Tags(_) => true,
+    }
+}
+
+fn column_def_has_unsafe_read(col: &ColumnDef) -> bool {
+    col.options
+        .iter()
+        .any(|opt| column_option_has_unsafe_read(&opt.option))
+}
+
+fn table_constraint_has_unsafe_read(constraint: &TableConstraint) -> bool {
+    match constraint {
+        TableConstraint::Check { expr, .. } => expr_has_unsafe_read(expr),
+        TableConstraint::Unique { .. }
+        | TableConstraint::PrimaryKey { .. }
+        | TableConstraint::ForeignKey { .. }
+        | TableConstraint::Index { .. }
+        | TableConstraint::FulltextOrSpatial { .. } => false,
+    }
 }
 
 fn is_allowed_target_name(
@@ -2202,17 +2308,13 @@ fn is_allowed_target_name(
             is_mssql_local_temp_ident(ident, sql_dialect)
         }
         2 => {
-            let schema = &parts[0].value;
+            let schema_ident = &parts[0];
+            let schema = &schema_ident.value;
             let table = &parts[1].value;
             if schema.is_empty() || table.is_empty() {
                 return false;
             }
-            if schema.eq_ignore_ascii_case("pg_temp")
-                && matches!(
-                    sql_dialect,
-                    None | Some(SqlDialect::Postgres) | Some(SqlDialect::Generic)
-                )
-            {
+            if is_pg_temp_ident(schema_ident, sql_dialect) {
                 return true;
             }
             schema_matches_allowed(schema, allowed_schemas)
@@ -2511,11 +2613,28 @@ fn statement_allowed_in_sandbox(
         }
         Statement::CreateTable(CreateTable {
             temporary,
+            global,
             name,
+            columns,
+            constraints,
+            clone,
+            primary_key,
             query,
             ..
         }) => {
+            if *global == Some(true) && !matches!(sql_dialect, Some(SqlDialect::Postgres)) {
+                return false;
+            }
+            if clone.is_some() {
+                return false;
+            }
             if !is_allowed_target_name(name, *temporary, sql_dialect, allowed_schemas) {
+                return false;
+            }
+            if columns.iter().any(column_def_has_unsafe_read)
+                || constraints.iter().any(table_constraint_has_unsafe_read)
+                || primary_key.as_deref().is_some_and(expr_has_unsafe_read)
+            {
                 return false;
             }
             if let Some(q) = query {
@@ -2553,7 +2672,8 @@ fn statement_allowed_in_sandbox(
                     return false;
                 }
             }
-            !ci.with.iter().any(expr_has_unsafe_read)
+            !ci.columns.iter().any(|o| expr_has_unsafe_read(&o.expr))
+                && !ci.with.iter().any(expr_has_unsafe_read)
                 && !ci.predicate.as_ref().is_some_and(expr_has_unsafe_read)
         }
         Statement::Drop {
@@ -2576,19 +2696,43 @@ fn statement_allowed_in_sandbox(
             if !is_allowed_target_name(name, false, sql_dialect, allowed_schemas) {
                 return false;
             }
-            operations.iter().all(|op| match op {
-                AlterTableOperation::RenameTable { table_name } => {
-                    if table_name.0.len() > 1 || matches!(sql_dialect, Some(SqlDialect::Mysql)) {
-                        is_allowed_target_name(table_name, false, sql_dialect, allowed_schemas)
-                    } else {
-                        true
+            !operations.is_empty()
+                && operations.iter().all(|op| match op {
+                    AlterTableOperation::AddColumn { column_def, .. } => {
+                        !column_def_has_unsafe_read(column_def)
                     }
-                }
-                AlterTableOperation::SwapWith { table_name } => {
-                    is_allowed_target_name(table_name, false, sql_dialect, allowed_schemas)
-                }
-                _ => true,
-            })
+                    AlterTableOperation::DropColumn { .. }
+                    | AlterTableOperation::RenameColumn { .. }
+                    | AlterTableOperation::DropConstraint { .. }
+                    | AlterTableOperation::RenameConstraint { .. } => true,
+                    AlterTableOperation::AlterColumn { op, .. } => match op {
+                        AlterColumnOperation::SetNotNull | AlterColumnOperation::DropNotNull | AlterColumnOperation::DropDefault => true,
+                        AlterColumnOperation::SetDefault { value } => !expr_has_unsafe_read(value),
+                        AlterColumnOperation::SetDataType { using, .. } => {
+                            !using.as_ref().is_some_and(expr_has_unsafe_read)
+                        }
+                        AlterColumnOperation::AddGenerated { .. } => true,
+                    },
+                    AlterTableOperation::AddConstraint(constraint) => {
+                        !table_constraint_has_unsafe_read(constraint)
+                    }
+                    AlterTableOperation::RenameTable { table_name } => {
+                        if table_name.0.len() == 1
+                            && matches!(
+                                sql_dialect,
+                                Some(SqlDialect::Postgres | SqlDialect::Sqlite)
+                            )
+                        {
+                            !table_name.0[0].value.is_empty()
+                        } else {
+                            is_allowed_target_name(table_name, false, sql_dialect, allowed_schemas)
+                        }
+                    }
+                    AlterTableOperation::SwapWith { table_name } => {
+                        is_allowed_target_name(table_name, false, sql_dialect, allowed_schemas)
+                    }
+                    _ => false,
+                })
         }
         Statement::AlterView { name, query, .. } => {
             is_allowed_target_name(name, false, sql_dialect, allowed_schemas)
@@ -2628,6 +2772,13 @@ fn statement_allowed_in_sandbox(
                             .as_ref()
                             .is_some_and(|o| o.exprs.iter().any(|e| expr_has_unsafe_read(&e.expr)))
                         && !query.limit.as_ref().is_some_and(expr_has_unsafe_read)
+                        && !query.offset.as_ref().is_some_and(|o| expr_has_unsafe_read(&o.value))
+                        && !query.limit_by.iter().any(expr_has_unsafe_read)
+                        && !query
+                            .fetch
+                            .as_ref()
+                            .and_then(|f| f.quantity.as_ref())
+                            .is_some_and(expr_has_unsafe_read)
                 }
                 _ => false,
             }

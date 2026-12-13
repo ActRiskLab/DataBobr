@@ -48,6 +48,12 @@ fn normalise_platform_key(raw: &str) -> String {
 /// `raw.githubusercontent.com` registry). Proxy build failures are surfaced
 /// rather than silently falling back to a direct client.
 fn make_client(base_url: &str) -> Result<Client, String> {
+    if crate::plugins::registry::is_offline_blocked_url(base_url) {
+        return Err(format!(
+            "Offline mode is enabled ({}=true); remote Tabularium request blocked",
+            crate::plugins::registry::OFFLINE_MODE_ENV
+        ));
+    }
     let base = normalise_base(base_url);
     let http = crate::proxy::app_http_client_012()?;
     Ok(Client::new_with_client(base, http))

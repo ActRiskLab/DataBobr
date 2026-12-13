@@ -180,10 +180,20 @@ pub async fn load_plugins_from_roots(
     };
 
     for path in entries {
+        let dir_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_owned);
+        let manifest_config = crate::plugins::installer::read_manifest::<ConfigManifest>(&path).ok();
+        let resolved_id = manifest_config
+            .as_ref()
+            .map(|config| config.id.clone().unwrap_or_else(|| config.name.clone()));
+
         if let Some(enabled) = enabled_ids {
-            if let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) {
-                if !enabled.iter().any(|id| id == dir_name) {
-                    log::info!("Skipping disabled plugin: {}", dir_name);
+            let effective_id = resolved_id.as_deref().or(dir_name.as_deref());
+            if let Some(id) = effective_id {
+                if !enabled.iter().any(|entry| entry == id) {
+                    log::info!("Skipping disabled plugin: {}", id);
                     continue;
                 }
             }
@@ -196,18 +206,17 @@ pub async fn load_plugins_from_roots(
         // always "already registered", so skipping them here would silently
         // swallow a plugin that claims one instead of routing it through
         // `load_plugin_from_dir`'s explicit collision refusal below.
-        if let Ok(config) = crate::plugins::installer::read_manifest::<ConfigManifest>(&path) {
-            let plugin_id = config.id.unwrap_or(config.name);
-            let already_registered = crate::drivers::registry::is_registered(&plugin_id).await;
-            if should_skip_rescan(&plugin_id, already_registered) {
+        if let Some(ref plugin_id) = resolved_id {
+            let already_registered = crate::drivers::registry::is_registered(plugin_id).await;
+            if should_skip_rescan(plugin_id, already_registered) {
                 continue;
             }
         }
 
-        let plugin_config = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|dir_name| plugin_configs.get(dir_name));
+        let plugin_config = resolved_id
+            .as_deref()
+            .and_then(|id| plugin_configs.get(id))
+            .or_else(|| dir_name.as_deref().and_then(|name| plugin_configs.get(name)));
 
         let interpreter_override = plugin_config.and_then(|c| c.interpreter.clone());
         let settings = plugin_config
@@ -216,11 +225,9 @@ pub async fn load_plugins_from_roots(
 
         if let Err(e) = load_plugin_from_dir(&path, interpreter_override, settings).await {
             log::error!("Failed to load plugin {:?}: {}", path, e);
-            let plugin_id = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("unknown")
-                .to_string();
+            let plugin_id = resolved_id
+                .or(dir_name)
+                .unwrap_or_else(|| "unknown".to_string());
             if let Ok(mut guard) = STARTUP_ERRORS.lock() {
                 push_startup_error(
                     &mut guard,
@@ -307,37 +314,14 @@ pub async fn load_plugin_from_dir(
         }
     };
 
-    let mut exec_path = path.join(&executable);
-    if !exec_path.exists() {
-        // On Windows, try appending .exe if the manifest omits it
-        if cfg!(windows) {
-            let with_exe = path.join(format!("{}.exe", executable));
-            if with_exe.exists() {
-                exec_path = with_exe;
-            } else {
-                return Err(format!("Plugin executable not found: {:?}", exec_path));
-            }
-        } else {
-            return Err(format!("Plugin executable not found: {:?}", exec_path));
-        }
-    }
-
-    let interpreter = interpreter_override.or(config.interpreter).or_else(|| {
-        if exec_path.extension().map(|e| e == "py").unwrap_or(false) {
-            #[cfg(windows)]
-            {
-                Some("python".to_string())
-            }
-            #[cfg(not(windows))]
-            {
-                Some("python3".to_string())
-            }
-        } else {
-            None
-        }
-    });
-
-    verify_plugin_executable_sha256(&manifest.id, &exec_path)?;
+    let policy = default_plugin_hash_policy();
+    let (exec_path, interpreter) = resolve_and_verify_plugin_executable_with_policy(
+        path,
+        &manifest.id,
+        &executable,
+        interpreter_override.or(config.interpreter),
+        &policy,
+    )?;
 
     let driver = RpcDriver::new(
         manifest,
@@ -443,16 +427,12 @@ pub(crate) fn verify_plugin_executable_sha256_with_policy(
         )
     })?;
 
-    let exec_filename = exec_path.file_name().and_then(|n| n.to_str());
-    let expected = hashes
-        .get(plugin_id)
-        .or_else(|| exec_filename.and_then(|name| hashes.get(name)))
-        .ok_or_else(|| {
-            format!(
-                "Plugin '{}' executable {:?} has no SHA-256 entry in {:?}",
-                plugin_id, exec_path, manifest_path
-            )
-        })?;
+    let expected = hashes.get(plugin_id).ok_or_else(|| {
+        format!(
+            "Plugin '{}' executable {:?} has no SHA-256 entry in {:?}",
+            plugin_id, exec_path, manifest_path
+        )
+    })?;
 
     let actual = compute_file_sha256_hex(exec_path)?;
     let expected_normalized = expected.trim().to_ascii_lowercase();
@@ -471,21 +451,98 @@ pub(crate) fn verify_plugin_executable_sha256_with_policy(
     Ok(())
 }
 
-pub(crate) fn verify_plugin_executable_sha256(
-    plugin_id: &str,
-    exec_path: &Path,
-) -> Result<(), String> {
+pub(crate) fn default_plugin_hash_policy() -> PluginHashPolicy {
     let manifest_env = std::env::var_os(PLUGIN_SHA256_MANIFEST_ENV)
         .map(|v| v.to_string_lossy().into_owned());
     let require_env = std::env::var_os(REQUIRE_PLUGIN_HASH_ENV)
         .map(|v| v.to_string_lossy().into_owned());
     let default_manifest =
         crate::paths::get_exe_plugins_dir().map(|dir| dir.join(DEFAULT_SHA256_MANIFEST_FILE));
-    let policy = resolve_plugin_hash_policy(
+    resolve_plugin_hash_policy(
         manifest_env.as_deref(),
         require_env.as_deref(),
         default_manifest,
-    );
+    )
+}
+
+pub(crate) fn is_sha256_policy_active(policy: &PluginHashPolicy) -> bool {
+    policy.require_hash
+        || policy.manifest_explicitly_configured
+        || policy.manifest_path.as_deref().is_some_and(|p| p.is_file())
+}
+
+pub(crate) fn resolve_and_verify_plugin_executable_with_policy(
+    plugin_dir: &Path,
+    plugin_id: &str,
+    executable: &str,
+    configured_interpreter: Option<String>,
+    policy: &PluginHashPolicy,
+) -> Result<(PathBuf, Option<String>), String> {
+    let mut exec_path = plugin_dir.join(executable);
+    if !exec_path.exists() {
+        if cfg!(windows) {
+            let with_exe = plugin_dir.join(format!("{}.exe", executable));
+            if with_exe.exists() {
+                exec_path = with_exe;
+            } else {
+                return Err(format!("Plugin executable not found: {:?}", exec_path));
+            }
+        } else {
+            return Err(format!("Plugin executable not found: {:?}", exec_path));
+        }
+    }
+
+    let canon_dir = std::fs::canonicalize(plugin_dir).map_err(|e| {
+        format!(
+            "Failed to canonicalize plugin directory {:?}: {}",
+            plugin_dir, e
+        )
+    })?;
+    let canon_exec = std::fs::canonicalize(&exec_path).map_err(|e| {
+        format!(
+            "Failed to canonicalize plugin executable {:?}: {}",
+            exec_path, e
+        )
+    })?;
+    if !canon_exec.starts_with(&canon_dir) {
+        return Err(format!(
+            "Plugin '{}' executable {:?} escapes plugin directory {:?}",
+            plugin_id, canon_exec, canon_dir
+        ));
+    }
+
+    let interpreter = configured_interpreter.or_else(|| {
+        if canon_exec.extension().map(|e| e == "py").unwrap_or(false) {
+            #[cfg(windows)]
+            {
+                Some("python".to_string())
+            }
+            #[cfg(not(windows))]
+            {
+                Some("python3".to_string())
+            }
+        } else {
+            None
+        }
+    });
+
+    if interpreter.is_some() && is_sha256_policy_active(policy) {
+        return Err(format!(
+            "Plugin '{}' cannot use an interpreter override while SHA-256 verification policy is active",
+            plugin_id
+        ));
+    }
+
+    verify_plugin_executable_sha256_with_policy(plugin_id, &canon_exec, policy)?;
+    Ok((canon_exec, interpreter))
+}
+
+#[allow(dead_code)]
+pub(crate) fn verify_plugin_executable_sha256(
+    plugin_id: &str,
+    exec_path: &Path,
+) -> Result<(), String> {
+    let policy = default_plugin_hash_policy();
     verify_plugin_executable_sha256_with_policy(plugin_id, exec_path, &policy)
 }
 
@@ -501,7 +558,7 @@ mod tests {
     }
 
     #[test]
-    fn sha256_verification_passes_when_matched_by_plugin_id_or_filename() {
+    fn sha256_verification_matches_strictly_by_plugin_id() {
         let temp = tempfile::tempdir().unwrap();
         let (exec_path, actual_hash) =
             write_sample_exec(temp.path(), "postgres-driver.exe", b"binary-payload");
@@ -532,12 +589,80 @@ mod tests {
         .unwrap();
         let policy_by_filename =
             resolve_plugin_hash_policy(None, None, Some(by_filename_manifest));
-        assert!(verify_plugin_executable_sha256_with_policy(
+        let err = verify_plugin_executable_sha256_with_policy(
             "postgres",
             &exec_path,
-            &policy_by_filename
+            &policy_by_filename,
         )
-        .is_ok());
+        .expect_err("filename-only manifest match must be rejected to prevent id spoofing");
+        assert!(err.contains("no SHA-256 entry"));
+    }
+
+    #[test]
+    fn executable_path_traversal_is_blocked() {
+        let temp = tempfile::tempdir().unwrap();
+        let plugin_dir = temp.path().join("my-plugin");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        let (outside_exec, hash) = write_sample_exec(temp.path(), "outside.exe", b"payload");
+        let _ = outside_exec;
+        let manifest_path = temp.path().join("plugins-sha256.json");
+        std::fs::write(
+            &manifest_path,
+            serde_json::json!({ "my-plugin": hash }).to_string(),
+        )
+        .unwrap();
+        let policy = resolve_plugin_hash_policy(Some(manifest_path.to_str().unwrap()), Some("1"), None);
+
+        let err = resolve_and_verify_plugin_executable_with_policy(
+            &plugin_dir,
+            "my-plugin",
+            "../outside.exe",
+            None,
+            &policy,
+        )
+        .expect_err("path traversal outside plugin dir must be rejected");
+        assert!(err.contains("escapes plugin directory"));
+    }
+
+    #[test]
+    fn interpreter_override_is_blocked_when_sha256_policy_active() {
+        let temp = tempfile::tempdir().unwrap();
+        let plugin_dir = temp.path().join("py-plugin");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        let (_exec_path, hash) = write_sample_exec(&plugin_dir, "driver.py", b"print('hi')");
+        let manifest_path = temp.path().join("plugins-sha256.json");
+        std::fs::write(
+            &manifest_path,
+            serde_json::json!({ "py-plugin": hash }).to_string(),
+        )
+        .unwrap();
+        let policy = resolve_plugin_hash_policy(Some(manifest_path.to_str().unwrap()), Some("1"), None);
+
+        let err = resolve_and_verify_plugin_executable_with_policy(
+            &plugin_dir,
+            "py-plugin",
+            "driver.py",
+            None,
+            &policy,
+        )
+        .expect_err(".py interpreter launch must be blocked when SHA-256 policy is active");
+        assert!(err.contains("interpreter override"));
+
+        let (_bin_exec, bin_hash) = write_sample_exec(&plugin_dir, "driver.exe", b"bin");
+        std::fs::write(
+            &manifest_path,
+            serde_json::json!({ "bin-plugin": bin_hash }).to_string(),
+        )
+        .unwrap();
+        let err_override = resolve_and_verify_plugin_executable_with_policy(
+            &plugin_dir,
+            "bin-plugin",
+            "driver.exe",
+            Some("cmd.exe".to_string()),
+            &policy,
+        )
+        .expect_err("explicit interpreter override must be blocked when SHA-256 policy is active");
+        assert!(err_override.contains("interpreter override"));
     }
 
     #[test]

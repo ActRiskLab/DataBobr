@@ -1174,7 +1174,7 @@ fn resolve_mcp_access_mode(
     let explicit = params.access_mode.is_some() || config.mcp_access_mode_default.is_some();
     let default_mode = config::default_mcp_access_mode(config, conn_id);
     let mut mode = params.effective_access_mode(default_mode);
-    if mode == AccessMode::FullAccess && !config.allow_mcp_full_access {
+    if mode == AccessMode::FullAccess && !config.allow_mcp_full_access.unwrap_or(false) {
         mode = AccessMode::ApproveForMe;
     }
     (mode, explicit)
@@ -1250,6 +1250,11 @@ async fn tool_run_query(
         conn.params.mcp_approval_mode.flatten(),
         kind,
     );
+    let require_all_approval = query_approval(
+        config.mcp_approval_mode.as_deref(),
+        conn.params.mcp_approval_mode.flatten(),
+        "select",
+    ) == QueryApproval::Required;
 
     let approval = match access_mode {
         AccessMode::ReadOnly => {
@@ -1304,7 +1309,8 @@ async fn tool_run_query(
                 } else {
                     QueryApproval::Disabled
                 }
-            } else if !db_params.allowed_write_schemas.is_empty()
+            } else if !require_all_approval
+                && !db_params.allowed_write_schemas.is_empty()
                 && !capabilities.query_classification
                 && ai_activity::is_allowed_sandbox_write(
                     query,
@@ -1349,14 +1355,19 @@ async fn tool_run_query(
             .mcp_preflight_explain
             .unwrap_or(DEFAULT_MCP_PREFLIGHT_EXPLAIN);
 
-        // Pre-flight EXPLAIN — best effort, never blocks.
-        let (explain_plan, explain_error) = if want_explain {
-            let outcome =
-                preflight::preflight_explain(driver.as_ref(), &db_params, query, None).await;
-            (outcome.plan, outcome.error)
-        } else {
-            (None, None)
-        };
+        // Pre-flight EXPLAIN — best effort, never blocks. Skip if multi-statement
+        // so non-SQL-typed plugins cannot execute trailing statements on EXPLAIN.
+        let explain_dialect = capabilities
+            .sql_dialect
+            .or_else(|| ai_activity::parse_sql_dialect_str(sandbox_dialect));
+        let (explain_plan, explain_error) =
+            if want_explain && !ai_activity::has_multiple_statements(query, explain_dialect) {
+                let outcome =
+                    preflight::preflight_explain(driver.as_ref(), &db_params, query, None).await;
+                (outcome.plan, outcome.error)
+            } else {
+                (None, None)
+            };
 
         let approval_id = ai_approval::new_approval_id();
         audit.approval_id = Some(approval_id.clone());

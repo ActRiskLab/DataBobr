@@ -733,7 +733,7 @@ async fn access_modes_enforcement(pg: &Plugin, mssql: &Plugin) {
     // 4. FullAccess: downgraded to ApproveForMe when allow_mcp_full_access is false
     //    (even if mcp_approval_mode == "off"), and executes directly when true.
     let mut cfg_no_full = app_config(false, "off");
-    cfg_no_full.allow_mcp_full_access = false;
+    cfg_no_full.allow_mcp_full_access = Some(false);
     let downgraded = run_query(
         &cfg_no_full,
         pg,
@@ -762,7 +762,7 @@ async fn access_modes_enforcement(pg: &Plugin, mssql: &Plugin) {
 
     heartbeat::clear().unwrap();
     let mut cfg_allow_full = default_cfg.clone();
-    cfg_allow_full.allow_mcp_full_access = true;
+    cfg_allow_full.allow_mcp_full_access = Some(true);
     let full_ok = run_query(
         &cfg_allow_full,
         pg,

@@ -109,7 +109,6 @@ fn supports_trailing_limit_clause_accepts_statements_verified_against_live_postg
         "WITH t AS (SELECT 1) SELECT * FROM t",
         "VALUES (1)",
         "TABLE foo",
-        "EXPLAIN SELECT 1",
     ] {
         assert!(
             supports_trailing_limit_clause(stmt),
@@ -120,12 +119,11 @@ fn supports_trailing_limit_clause_accepts_statements_verified_against_live_postg
 
 #[test]
 fn supports_trailing_limit_clause_rejects_statements_verified_against_live_postgres() {
-    // The core of #70: SHOW and CALL return a result set
+    // The core of #70: SHOW, CALL, and EXPLAIN return a result set
     // (returns_result_set == true) but PostgreSQL rejects a trailing LIMIT
-    // after either with "syntax error at or near LIMIT" — verified directly
-    // against a live instance. Only these two should skip SQL pagination
+    // after them with "syntax error at or near LIMIT" — skip SQL pagination
     // and fall back to capping rows client-side instead.
-    for stmt in ["SHOW search_path", "CALL foo()"] {
+    for stmt in ["SHOW search_path", "CALL foo()", "EXPLAIN SELECT 1"] {
         assert!(
             !supports_trailing_limit_clause(stmt),
             "expected {stmt:?} to reject a trailing LIMIT clause"
@@ -1003,7 +1001,12 @@ fn can_wrap_statement_in_timeout_txn_allows_queries_and_excludes_non_txn_ddl() {
         "CREATE UNIQUE INDEX CONCURRENTLY idx_t ON t (id)",
         "DROP INDEX CONCURRENTLY idx_t",
         "REINDEX DATABASE testdb",
+        "REINDEX TABLE CONCURRENTLY t",
         "ALTER SYSTEM SET work_mem = '64MB'",
+        "ALTER TYPE mood ADD VALUE 'happy'",
+        "CREATE RESOURCE GROUP rg1 WITH (concurrency = 10)",
+        "ALTER RESOURCE QUEUE rq1 WITH (active_statements = 5)",
+        "DROP RESOURCE GROUP rg1",
     ] {
         assert!(
             !can_wrap_statement_in_timeout_txn(disallowed),

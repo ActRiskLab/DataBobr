@@ -317,7 +317,7 @@ pub async fn uninstall_plugin(runtime: &RuntimeContext, plugin_id: String) -> Re
 }
 
 pub fn get_installed_plugins(runtime: &RuntimeContext) -> Vec<InstalledPluginInfo> {
-    installer::list_installed_from(&runtime.paths.plugins_dir())
+    installer::list_installed_from_roots(&search_roots_for_runtime(runtime))
 }
 
 pub async fn disable_plugin(plugin_id: String) -> Result<(), String> {
@@ -340,8 +340,10 @@ pub fn get_plugin_manifest(
     plugin_id: String,
 ) -> Result<PluginManifest, String> {
     validate_plugin_id(&plugin_id)?;
-    let plugin_dir =
-        crate::plugins::layout::resolve_driver(&runtime.paths.plugins_dir(), &plugin_id)?;
+    let plugin_dir = crate::plugins::layout::resolve_driver_in_roots(
+        &search_roots_for_runtime(runtime),
+        &plugin_id,
+    )?;
     let config: ConfigManifest = installer::read_manifest(&plugin_dir)
         .map_err(|error| format!("Failed to read manifest for '{plugin_id}': {error}"))?;
     Ok(plugin_manifest(config))
@@ -520,13 +522,24 @@ fn plugin_configuration(
     )
 }
 
+fn search_roots_for_runtime(runtime: &RuntimeContext) -> Vec<std::path::PathBuf> {
+    let configured = runtime.paths.plugins_dir();
+    if configured == crate::paths::get_plugins_dir() {
+        crate::paths::get_plugin_search_roots()
+    } else {
+        vec![configured]
+    }
+}
+
 async fn load_plugin(
     runtime: &RuntimeContext,
     config: &AppConfig,
     plugin_id: &str,
 ) -> Result<(), String> {
-    let plugin_dir =
-        crate::plugins::layout::resolve_driver(&runtime.paths.plugins_dir(), plugin_id)?;
+    let plugin_dir = crate::plugins::layout::resolve_driver_in_roots(
+        &search_roots_for_runtime(runtime),
+        plugin_id,
+    )?;
     let (interpreter_override, settings) = plugin_configuration(config, plugin_id);
     crate::plugins::manager::load_plugin_from_dir(&plugin_dir, interpreter_override, settings).await
 }

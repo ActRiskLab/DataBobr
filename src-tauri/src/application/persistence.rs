@@ -393,6 +393,8 @@ fn merge_config(existing: &mut AppConfig, update: AppConfig) {
         mcp_output_format,
         mcp_readonly_default,
         mcp_readonly_connections,
+        mcp_access_mode_default,
+        allow_mcp_full_access,
         mcp_approval_mode,
         mcp_approval_timeout_seconds,
         mcp_preflight_explain,

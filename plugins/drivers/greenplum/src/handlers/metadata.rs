@@ -413,23 +413,54 @@ async fn ensure_base_table(
     table: &str,
     schema: &str,
 ) -> Result<(), String> {
-    let rows = client::query_rows(
-        conn_params,
-        "SELECT table_type::text FROM information_schema.tables \
-         WHERE table_schema = $1 AND table_name = $2",
-        &[&schema, &table],
-    )
-    .await?;
+    let server_info = client::get_server_info(conn_params).await?;
+    if server_info.is_greenplum && server_info.server_version_num < 100_000 {
+        let rows = client::query_rows(
+            conn_params,
+            "SELECT c.relkind::text AS relkind, c.relstorage::text AS relstorage \
+             FROM pg_class c \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relname = $2",
+            &[&schema, &table],
+        )
+        .await?;
 
-    match rows
-        .first()
-        .and_then(|r| r.try_get::<_, String>("table_type").ok())
-    {
-        Some(t) if t == "BASE TABLE" => Ok(()),
-        Some(other) => Err(format!(
-            "{table} is a {other}, not a base table; get_table_ddl only supports base tables"
-        )),
-        None => Err(format!("Table {table} not found or empty")),
+        match rows.first().map(|r| {
+            (
+                r.try_get::<_, String>("relkind").unwrap_or_default(),
+                r.try_get::<_, String>("relstorage").unwrap_or_default(),
+            )
+        }) {
+            Some((ref k, ref s)) if k == "r" && s != "x" => Ok(()),
+            Some((ref k, ref s)) if k == "r" && s == "x" => Err(format!(
+                "{table} is an external table, not a base table; get_table_ddl only supports base tables"
+            )),
+            Some((other, _)) => Err(format!(
+                "{table} is not a base table (relkind '{other}'); get_table_ddl only supports base tables"
+            )),
+            None => Err(format!("Table {table} not found or empty")),
+        }
+    } else {
+        let rows = client::query_rows(
+            conn_params,
+            "SELECT c.relkind::text AS relkind \
+             FROM pg_class c \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relname = $2",
+            &[&schema, &table],
+        )
+        .await?;
+
+        match rows
+            .first()
+            .and_then(|r| r.try_get::<_, String>("relkind").ok())
+        {
+            Some(ref k) if k == "r" => Ok(()),
+            Some(other) => Err(format!(
+                "{table} is not a base table (relkind '{other}'); get_table_ddl only supports base tables"
+            )),
+            None => Err(format!("Table {table} not found or empty")),
+        }
     }
 }
 
@@ -1001,6 +1032,9 @@ pub async fn get_view_columns(id: Value, params: &Value) -> Value {
 
 pub async fn create_view(id: Value, params: &Value) -> Value {
     let conn_params = ConnectionParams::from_value(inner_params(params));
+    if conn_params.read_only {
+        return error_response(id, -32603, "Connection is read-only");
+    }
     let view_name = params
         .get("view_name")
         .and_then(Value::as_str)
@@ -1027,6 +1061,9 @@ pub async fn create_view(id: Value, params: &Value) -> Value {
 
 pub async fn alter_view(id: Value, params: &Value) -> Value {
     let conn_params = ConnectionParams::from_value(inner_params(params));
+    if conn_params.read_only {
+        return error_response(id, -32603, "Connection is read-only");
+    }
     let view_name = params
         .get("view_name")
         .and_then(Value::as_str)
@@ -1053,6 +1090,9 @@ pub async fn alter_view(id: Value, params: &Value) -> Value {
 
 pub async fn drop_view(id: Value, params: &Value) -> Value {
     let conn_params = ConnectionParams::from_value(inner_params(params));
+    if conn_params.read_only {
+        return error_response(id, -32603, "Connection is read-only");
+    }
     let view_name = params
         .get("view_name")
         .and_then(Value::as_str)
@@ -1113,7 +1153,7 @@ pub async fn get_materialized_view_columns(id: Value, params: &Value) -> Value {
     // returns the same column shape as get_columns (which routes matviews to
     // the same function). Uses row_to_table_column with is_generated,
     // datetime_precision, full_type, etc. (#220 item 6 + review finding).
-    match fetch_materialized_view_columns(&conn_params, schema, view_name).await {
+    match fetch_materialized_view_columns(&conn_params, view_name, schema).await {
         Ok(columns) => ok_response(id, json!(columns)),
         Err(e) => error_response(id, -32603, &e),
     }
@@ -1164,6 +1204,9 @@ pub async fn get_materialized_view_definition(id: Value, params: &Value) -> Valu
 
 pub async fn refresh_materialized_view(id: Value, params: &Value) -> Value {
     let conn_params = ConnectionParams::from_value(inner_params(params));
+    if conn_params.read_only {
+        return error_response(id, -32603, "Connection is read-only");
+    }
     let view_name = params
         .get("view_name")
         .and_then(Value::as_str)
@@ -1304,7 +1347,9 @@ pub async fn get_routine_parameters(id: Value, params: &Value) -> Value {
     let query = r#"
         SELECT p.parameter_name, p.data_type, p.parameter_mode, p.ordinal_position
         FROM information_schema.parameters p
-        JOIN information_schema.routines r ON p.specific_name = r.specific_name
+        JOIN information_schema.routines r
+          ON p.specific_name = r.specific_name
+         AND p.specific_schema = r.specific_schema
         WHERE r.routine_schema = $1 AND r.routine_name = $2
         ORDER BY p.ordinal_position
     "#;
@@ -1339,15 +1384,27 @@ pub async fn get_routine_definition(id: Value, params: &Value) -> Value {
         .and_then(Value::as_str)
         .unwrap_or("public");
 
-    let query = r#"
+    let server_info = match client::get_server_info(&conn_params).await {
+        Ok(info) => info,
+        Err(e) => return error_response(id, -32603, &e),
+    };
+    let routine_filter = if server_info.server_version_num >= 110_000 {
+        "AND p.prokind IN ('f', 'p')"
+    } else {
+        "AND NOT p.proisagg AND NOT p.proiswindow"
+    };
+    let query = format!(
+        r#"
         SELECT pg_get_functiondef(p.oid) as definition
         FROM pg_proc p
         JOIN pg_namespace n ON p.pronamespace = n.oid
         WHERE n.nspname = $1 AND p.proname = $2
+          {routine_filter}
         LIMIT 1
-    "#;
+    "#
+    );
 
-    match client::query_rows(&conn_params, query, &[&schema, &routine_name]).await {
+    match client::query_rows(&conn_params, &query, &[&schema, &routine_name]).await {
         Ok(rows) => match rows.first() {
             Some(row) => {
                 let definition: String = row.try_get("definition").unwrap_or_default();
@@ -1443,6 +1500,9 @@ pub async fn get_trigger_definition(id: Value, params: &Value) -> Value {
 
 pub async fn create_trigger(id: Value, params: &Value) -> Value {
     let conn_params = ConnectionParams::from_value(inner_params(params));
+    if conn_params.read_only {
+        return error_response(id, -32603, "Connection is read-only");
+    }
     let trigger_sql = params
         .get("trigger_sql")
         .and_then(Value::as_str)
@@ -1456,6 +1516,9 @@ pub async fn create_trigger(id: Value, params: &Value) -> Value {
 
 pub async fn drop_trigger(id: Value, params: &Value) -> Value {
     let conn_params = ConnectionParams::from_value(inner_params(params));
+    if conn_params.read_only {
+        return error_response(id, -32603, "Connection is read-only");
+    }
     let trigger_name = params
         .get("trigger_name")
         .and_then(Value::as_str)

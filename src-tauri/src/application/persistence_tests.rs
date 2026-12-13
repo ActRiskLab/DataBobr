@@ -526,3 +526,33 @@ fn database_backup_plan_survives_unrelated_config_updates() {
     .unwrap();
     assert_eq!(load_config(&runtime).database_backup_plan, Some(plan));
 }
+
+#[test]
+fn mcp_access_mode_fields_survive_partial_config_updates() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = runtime(temp.path());
+    save_config(
+        &runtime,
+        AppConfig {
+            mcp_access_mode_default: Some(crate::models::AccessMode::SandboxWrite),
+            allow_mcp_full_access: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    save_config(
+        &runtime,
+        AppConfig {
+            language: Some("ru".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let reloaded = load_config(&runtime);
+    assert_eq!(
+        reloaded.mcp_access_mode_default,
+        Some(crate::models::AccessMode::SandboxWrite)
+    );
+    assert_eq!(reloaded.allow_mcp_full_access, Some(true));
+    assert_eq!(reloaded.language.as_deref(), Some("ru"));
+}

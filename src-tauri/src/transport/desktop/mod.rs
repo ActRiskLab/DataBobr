@@ -805,31 +805,32 @@ fn is_debug_mode() -> bool {
 
 #[cfg(windows)]
 mod windows_rdp {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{
+        RedrawWindow, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE,
+    };
     use windows_sys::Win32::System::RemoteDesktop::{
         NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
     };
+    use windows_sys::Win32::UI::Shell::{
+        DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, DefWindowProcW, IsIconic, PostMessageW, SetWindowLongPtrW, SetWindowPos,
-        GWLP_WNDPROC, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-        WM_DESTROY, WM_PAINT, WM_WTSSESSION_CHANGE, WNDPROC, WTS_REMOTE_CONNECT,
+        IsIconic, SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, WM_NCDESTROY, WM_WTSSESSION_CHANGE, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT,
         WTS_SESSION_UNLOCK,
     };
 
-    fn prev_wndprocs() -> &'static Mutex<HashMap<isize, isize>> {
-        static PROCS: OnceLock<Mutex<HashMap<isize, isize>>> = OnceLock::new();
-        PROCS.get_or_init(Default::default)
-    }
+    const RDP_SUBCLASS_ID: usize = 0x4442_5244;
 
-    /// Registers `window` for WTS session notifications and subclasses its
-    /// `HWND` so RDP reconnect (`WTS_REMOTE_CONNECT`) and session unlock
-    /// (`WTS_SESSION_UNLOCK`) trigger a non-blocking repaint.
-    pub(super) fn install_session_repaint_hook(window: &tauri::WebviewWindow) {
+    /// Registers `window` for WTS session notifications and attaches a Win32
+    /// `comctl32` subclass so RDP reconnect (`WTS_REMOTE_CONNECT`), console
+    /// reconnect (`WTS_CONSOLE_CONNECT`), and session unlock
+    /// (`WTS_SESSION_UNLOCK`) trigger a safe repaint across child HWNDs without
+    /// mutating WebView2/tao's window procedure chain.
+    pub(crate) fn install_session_repaint_hook(window: &tauri::WebviewWindow) {
         let Ok(raw_hwnd) = window.hwnd() else {
-            log::warn!("Skipping RDP session repaint hook: main window HWND unavailable");
+            log::warn!("Skipping RDP session repaint hook: window HWND unavailable");
             return;
         };
         let hwnd: HWND = raw_hwnd.0;
@@ -837,17 +838,20 @@ mod windows_rdp {
             return;
         }
 
-        let key = hwnd as isize;
-        {
-            let guard = prev_wndprocs().lock().unwrap_or_else(|e| e.into_inner());
-            if guard.contains_key(&key) {
-                return;
-            }
-        }
-
         // SAFETY: `hwnd` is a valid top-level window handle owned by this
         // process on the main UI thread.
         unsafe {
+            let mut existing_ref = 0usize;
+            if GetWindowSubclass(
+                hwnd,
+                Some(rdp_subclass_proc),
+                RDP_SUBCLASS_ID,
+                &mut existing_ref,
+            ) != 0
+            {
+                return;
+            }
+
             if WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) == 0 {
                 log::warn!(
                     "WTSRegisterSessionNotification failed: {}",
@@ -856,82 +860,53 @@ mod windows_rdp {
                 return;
             }
 
-            let hook_fn: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
-                rdp_wndproc;
-            let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (hook_fn as usize) as _) as isize;
-            if prev == 0 {
+            if SetWindowSubclass(hwnd, Some(rdp_subclass_proc), RDP_SUBCLASS_ID, 0) == 0 {
                 log::warn!(
-                    "SetWindowLongPtrW(GWLP_WNDPROC) failed: {}",
+                    "SetWindowSubclass failed: {}",
                     std::io::Error::last_os_error()
                 );
                 let _ = WTSUnRegisterSessionNotification(hwnd);
-                return;
             }
-
-            prev_wndprocs()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, prev);
         }
     }
 
-    unsafe extern "system" fn rdp_wndproc(
+    unsafe extern "system" fn rdp_subclass_proc(
         hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
+        uidsubclass: usize,
+        _dwrefdata: usize,
     ) -> LRESULT {
         if msg == WM_WTSSESSION_CHANGE
-            && matches!(wparam as u32, WTS_REMOTE_CONNECT | WTS_SESSION_UNLOCK)
+            && matches!(
+                wparam as u32,
+                WTS_REMOTE_CONNECT | WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT
+            )
+            && IsIconic(hwnd) == 0
         {
-            // Force frame/client recomposition without stealing focus or
+            // Force frame and child HWND redraw without stealing focus or
             // altering window position/size/z-order.
-            if IsIconic(hwnd) == 0 {
-                SetWindowPos(
-                    hwnd,
-                    std::ptr::null_mut(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
-                );
-            }
-            PostMessageW(hwnd, WM_PAINT, 0, 0);
-        }
-
-        if msg == WM_DESTROY {
+            let _ = SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
+            );
+            let _ = RedrawWindow(
+                hwnd,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME,
+            );
+        } else if msg == WM_NCDESTROY {
             let _ = WTSUnRegisterSessionNotification(hwnd);
-            let prev = prev_wndprocs()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&(hwnd as isize));
-            if let Some(prev_addr) = prev.filter(|&addr| addr != 0) {
-                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, prev_addr as _);
-                let prev_proc: WNDPROC = Some(std::mem::transmute::<
-                    usize,
-                    unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
-                >(prev_addr as usize));
-                return CallWindowProcW(prev_proc, hwnd, msg, wparam, lparam);
-            }
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
+            let _ = RemoveWindowSubclass(hwnd, Some(rdp_subclass_proc), uidsubclass);
         }
 
-        let prev = prev_wndprocs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&(hwnd as isize))
-            .copied();
-
-        match prev.filter(|&addr| addr != 0) {
-            Some(prev_addr) => {
-                let prev_proc: WNDPROC = Some(std::mem::transmute::<
-                    usize,
-                    unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
-                >(prev_addr as usize));
-                CallWindowProcW(prev_proc, hwnd, msg, wparam, lparam)
-            }
-            None => DefWindowProcW(hwnd, msg, wparam, lparam),
-        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
     }
 }

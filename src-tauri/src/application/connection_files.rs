@@ -975,24 +975,44 @@ fn persist_imported_ssh_secrets(
     connection: &mut SshConnection,
 ) -> Result<(), String> {
     crate::credential_cache::invalidate_all_for_connection(credential_cache, &connection.id);
-    if connection.save_in_keychain.unwrap_or(false) {
-        set_imported_secret(
-            runtime,
-            credential_cache,
-            &connection.id,
-            "ssh",
-            connection.password.as_deref(),
-        )?;
-        set_imported_secret(
-            runtime,
-            credential_cache,
-            &connection.id,
-            "ssh_passphrase",
-            connection.key_passphrase.as_deref(),
-        )?;
-        connection.password = None;
-        connection.key_passphrase = None;
+    let has_plaintext_secret = connection
+        .password
+        .as_deref()
+        .is_some_and(|v| !v.is_empty())
+        || connection
+            .key_passphrase
+            .as_deref()
+            .is_some_and(|v| !v.is_empty());
+
+    if connection.save_in_keychain == Some(false) {
+        if has_plaintext_secret && !crate::persistence::allow_plaintext_secrets() {
+            return Err(crate::persistence::plaintext_secrets_disabled_error());
+        }
+        return Ok(());
     }
+    if connection.save_in_keychain.is_none() {
+        if !has_plaintext_secret {
+            return Ok(());
+        }
+        connection.save_in_keychain = Some(true);
+    }
+
+    set_imported_secret(
+        runtime,
+        credential_cache,
+        &connection.id,
+        "ssh",
+        connection.password.as_deref(),
+    )?;
+    set_imported_secret(
+        runtime,
+        credential_cache,
+        &connection.id,
+        "ssh_passphrase",
+        connection.key_passphrase.as_deref(),
+    )?;
+    connection.password = None;
+    connection.key_passphrase = None;
     Ok(())
 }
 

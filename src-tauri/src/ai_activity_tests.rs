@@ -1471,4 +1471,59 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn hardening_blocks_audit_poc_bypasses_in_read_only_and_sandbox() {
+        let allowed = vec!["sandbox_*".to_string()];
+
+        // 1. Read-only AST bypasses (set_config, OPENQUERY, SHOW WINDOW / frame).
+        for (sql, dialect) in [
+            ("SELECT set_config('role', 'admin', false)", "postgres"),
+            ("SELECT pg_sleep(10)", "postgres"),
+            ("SELECT * FROM OPENQUERY(MY_LINKED, 'DELETE FROM prod.dbo.users')", "mssql"),
+            (
+                "SHOW TABLES WHERE (SELECT sum(1) OVER w FROM users WINDOW w AS (ORDER BY lo_export(1,'/tmp/x'))) = 1",
+                "mysql",
+            ),
+            (
+                "SHOW TABLES WHERE (SELECT sum(1) OVER (ORDER BY id ROWS BETWEEN (SELECT 1 FROM users FOR UPDATE) PRECEDING AND CURRENT ROW) FROM users) = 1",
+                "mysql",
+            ),
+        ] {
+            assert_ne!(
+                classify_query_kind_for_dialect(sql, crate::ai_activity::parse_sql_dialect_str(dialect)),
+                "select",
+                "expected non-select for audit PoC: {sql}"
+            );
+        }
+
+        // 2. Sandbox DDL expression bypasses & quoted "PG_TEMP" / generic #temp bypasses.
+        for (sql, dialect) in [
+            ("CREATE TABLE sandbox_1.t (id INT DEFAULT lo_export(1, '/tmp/x'))", "postgres"),
+            ("CREATE TABLE sandbox_1.t (id INT CHECK (lo_export(1, '/tmp/x') > 0))", "postgres"),
+            ("CREATE TABLE sandbox_1.t (id INT, CONSTRAINT ck CHECK (lo_export(1, '/tmp/x') > 0))", "postgres"),
+            ("CREATE INDEX idx ON sandbox_1.t ((query_to_xml('DELETE FROM public.users', false, true, '')))", "postgres"),
+            ("ALTER TABLE sandbox_1.t ADD CONSTRAINT ck CHECK (lo_export(1, '/tmp/x') > 0)", "postgres"),
+            ("ALTER TABLE sandbox_1.t ADD COLUMN c INT DEFAULT lo_export(1, '/tmp/x')", "postgres"),
+            ("SELECT * INTO sandbox_1.x FROM users OFFSET (SELECT lo_export(1, '/tmp/x'))", "postgres"),
+            (r#"CREATE TABLE "PG_TEMP".evil (id INT)"#, "postgres"),
+            ("CREATE TABLE #evil (id INT)", "duckdb"),
+            ("DROP TABLE pg_temp.users", "duckdb"),
+            ("ALTER TABLE sandbox_1.t RENAME TO evil_table", "mysql"),
+            ("ALTER TABLE sandbox_1.t RENAME TO evil_table", "duckdb"),
+            ("CREATE GLOBAL TEMP TABLE evil_perm (id INT)", "duckdb"),
+        ] {
+            assert!(
+                !is_allowed_sandbox_write(sql, dialect, &allowed),
+                "expected sandbox_write to deny audit PoC ({dialect}): {sql}"
+            );
+        }
+
+        // Unquoted lowercase pg_temp in Postgres still works.
+        assert!(is_allowed_sandbox_write(
+            "CREATE TABLE pg_temp.work (id INT)",
+            "postgres",
+            &[]
+        ));
+    }
 }

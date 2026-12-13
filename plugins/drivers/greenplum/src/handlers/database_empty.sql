@@ -4,7 +4,7 @@ BEGIN
     FOR s IN SELECT nspname, pg_get_userbyid(nspowner) AS owner, nspowner, nspacl,
                     obj_description(oid, 'pg_namespace') AS comment
              FROM pg_namespace
-             WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'
+             WHERE nspname !~ '^pg_' AND nspname NOT IN ('information_schema', 'gp_toolkit')
     LOOP
         EXECUTE format('DROP SCHEMA %I CASCADE', s.nspname);
         EXECUTE format('CREATE SCHEMA %I AUTHORIZATION %I', s.nspname, s.owner);
