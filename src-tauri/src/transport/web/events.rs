@@ -239,6 +239,7 @@ impl WebEventBus {
             | "table_transfer_progress"
             | "export_progress"
             | "connection-metadata-invalidated"
+            | "databobr://shared-canvas-updated"
             | "tabularis://plugin-activated" => Some(AuthorizationLevel::Database),
             "theme-catalog-changed"
             | "ui-state://changed"

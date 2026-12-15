@@ -86,3 +86,22 @@ pub fn format_for_prompt(context: &AiSchemaContext, identifier_quote: &str) -> S
 
     lines.join("\n")
 }
+
+/// Appends cached OpenMetadata business descriptions, tags, and Confluence docs
+/// to a formatted schema prompt without ever including table row data.
+pub fn enrich_prompt_with_catalog(base_prompt: &str, catalog_notes: &[String]) -> String {
+    if catalog_notes.is_empty() {
+        return base_prompt.to_string();
+    }
+    let mut out = String::from(base_prompt);
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    out.push_str("Corporate Catalog Context (OpenMetadata / Confluence):\n");
+    for entry in catalog_notes {
+        out.push_str("- ");
+        out.push_str(entry);
+        out.push('\n');
+    }
+    out.trim_end().to_string()
+}

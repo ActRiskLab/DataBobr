@@ -14,6 +14,7 @@ pub struct ApplicationState {
     pub connection_cache: Arc<crate::connection_cache::ConnectionCache>,
     pub import_envelope_cache: Arc<ImportEnvelopeCache>,
     pub pending_explain_file: Arc<crate::explain_import::PendingExplainFile>,
+    pub shared_canvas: Arc<tokio::sync::RwLock<crate::shared_canvas::SharedCanvasState>>,
     pub web_active_connections: Mutex<HashMap<Uuid, HashSet<String>>>,
     pub web_approval_owners: Mutex<HashMap<String, Uuid>>,
     pub web_preferences:
@@ -54,6 +55,9 @@ impl Default for ApplicationState {
             connection_cache: Arc::new(crate::connection_cache::ConnectionCache::default()),
             import_envelope_cache: Arc::new(ImportEnvelopeCache::default()),
             pending_explain_file: Arc::new(crate::explain_import::PendingExplainFile::default()),
+            shared_canvas: Arc::new(tokio::sync::RwLock::new(
+                crate::shared_canvas::SharedCanvasState::default(),
+            )),
             web_active_connections: Mutex::new(HashMap::new()),
             web_approval_owners: Mutex::new(HashMap::new()),
             web_preferences: Mutex::new(HashMap::new()),

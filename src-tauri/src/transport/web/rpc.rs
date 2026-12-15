@@ -202,6 +202,8 @@ enum RpcCommand {
     Plugin(PluginRpcCommand),
     Operational(OperationalRpcCommand),
     McpHost(McpHostRpcCommand),
+    SharedCanvas(SharedCanvasRpcCommand),
+    Catalog(CatalogRpcCommand),
     WriteUnlock(WriteUnlockRpcCommand),
 }
 
@@ -216,6 +218,25 @@ enum WriteUnlockRpcCommand {
 enum McpHostRpcCommand {
     GetStatus,
     InstallConfig,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SharedCanvasRpcCommand {
+    GetState,
+    UpdateState,
+    GetInfo,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CatalogRpcCommand {
+    GetStatus,
+    SyncOpenMetadata,
+    SyncConfluence,
+    SetToken,
+    DeleteToken,
+    LookupTable,
+    Search,
+    ClearCache,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2152,6 +2173,22 @@ impl RpcDispatcher {
                     .await
                     .map_err(InvocationError::Application)
             }
+            RpcCommand::SharedCanvas(command) => {
+                let command = decode_shared_canvas_command(command, body)
+                    .map_err(InvocationError::InvalidPayload)?;
+                self.application
+                    .execute_shared_canvas_command(context, command)
+                    .await
+                    .map_err(InvocationError::Application)
+            }
+            RpcCommand::Catalog(command) => {
+                let command = decode_catalog_command(command, body)
+                    .map_err(InvocationError::InvalidPayload)?;
+                self.application
+                    .execute_catalog_command(context, command)
+                    .await
+                    .map_err(InvocationError::Application)
+            }
             RpcCommand::ReadSqlFile => {
                 let request: ReadSqlFileRequest =
                     decode_payload(body).map_err(InvocationError::InvalidPayload)?;
@@ -2274,6 +2311,8 @@ impl RpcCommand {
                 .or_else(|| PluginRpcCommand::parse(name).map(Self::Plugin))
                 .or_else(|| OperationalRpcCommand::parse(name).map(Self::Operational))
                 .or_else(|| McpHostRpcCommand::parse(name).map(Self::McpHost))
+                .or_else(|| SharedCanvasRpcCommand::parse(name).map(Self::SharedCanvas))
+                .or_else(|| CatalogRpcCommand::parse(name).map(Self::Catalog))
                 .or_else(|| WriteUnlockRpcCommand::parse(name).map(Self::WriteUnlock))
                 .or_else(|| ThemeRpcCommand::parse(name).map(Self::Theme))
                 .or_else(|| HostSettingsRpcCommand::parse(name).map(Self::HostSettings))
@@ -2430,6 +2469,26 @@ impl RpcCommand {
                 application_error_code: "MCP_HOST_CONFIGURATION_FAILED",
                 application_error_status: StatusCode::CONFLICT,
             },
+            Self::SharedCanvas(_) => CommandMetadata {
+                authorization: AuthorizationLevel::Database,
+                application_error_code: "SHARED_CANVAS_COMMAND_FAILED",
+                application_error_status: StatusCode::CONFLICT,
+            },
+            Self::Catalog(command) => CommandMetadata {
+                authorization: match command {
+                    CatalogRpcCommand::SetToken
+                    | CatalogRpcCommand::DeleteToken
+                    | CatalogRpcCommand::ClearCache => AuthorizationLevel::LocalAdmin,
+                    CatalogRpcCommand::SyncOpenMetadata | CatalogRpcCommand::SyncConfluence => {
+                        AuthorizationLevel::Sensitive
+                    }
+                    CatalogRpcCommand::GetStatus
+                    | CatalogRpcCommand::LookupTable
+                    | CatalogRpcCommand::Search => AuthorizationLevel::Database,
+                },
+                application_error_code: "CATALOG_COMMAND_FAILED",
+                application_error_status: StatusCode::CONFLICT,
+            },
             Self::ReadSqlFile | Self::WriteSqlFile => CommandMetadata {
                 authorization: AuthorizationLevel::LocalAdmin,
                 application_error_code: "SQL_FILE_COMMAND_FAILED",
@@ -2459,6 +2518,33 @@ impl McpHostRpcCommand {
         Some(match name {
             "get_mcp_status" => Self::GetStatus,
             "install_mcp_config" => Self::InstallConfig,
+            _ => return None,
+        })
+    }
+}
+
+impl SharedCanvasRpcCommand {
+    fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "get_shared_canvas_state" => Self::GetState,
+            "update_shared_canvas_state" => Self::UpdateState,
+            "get_shared_canvas_info" => Self::GetInfo,
+            _ => return None,
+        })
+    }
+}
+
+impl CatalogRpcCommand {
+    fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "get_catalog_status" => Self::GetStatus,
+            "sync_openmetadata_catalog" => Self::SyncOpenMetadata,
+            "sync_confluence_catalog" => Self::SyncConfluence,
+            "set_catalog_token" => Self::SetToken,
+            "delete_catalog_token" => Self::DeleteToken,
+            "lookup_catalog_table" => Self::LookupTable,
+            "search_catalog" => Self::Search,
+            "clear_catalog_cache" => Self::ClearCache,
             _ => return None,
         })
     }
@@ -3421,6 +3507,114 @@ fn decode_mcp_host_command(
             McpHostCommand::InstallConfig {
                 client_id: request.client_id,
             }
+        }
+    })
+}
+
+fn decode_shared_canvas_command(
+    command: SharedCanvasRpcCommand,
+    body: &[u8],
+) -> Result<crate::application::shared_canvas::SharedCanvasCommand, String> {
+    use crate::application::shared_canvas::SharedCanvasCommand;
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct UpdateEnvelope {
+        request: crate::shared_canvas::UpdateSharedCanvasRequest,
+    }
+    Ok(match command {
+        SharedCanvasRpcCommand::GetState => {
+            decode_empty_payload(body)?;
+            SharedCanvasCommand::GetState
+        }
+        SharedCanvasRpcCommand::UpdateState => {
+            let payload: UpdateEnvelope = decode_payload(body)?;
+            SharedCanvasCommand::UpdateState(payload.request)
+        }
+        SharedCanvasRpcCommand::GetInfo => {
+            decode_empty_payload(body)?;
+            SharedCanvasCommand::GetInfo
+        }
+    })
+}
+
+fn decode_catalog_command(
+    command: CatalogRpcCommand,
+    body: &[u8],
+) -> Result<crate::application::catalog::CatalogCommand, String> {
+    use crate::application::catalog::CatalogCommand;
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SetTokenPayload {
+        source: String,
+        token: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct DeleteTokenPayload {
+        source: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct LookupTablePayload {
+        database: Option<String>,
+        schema: Option<String>,
+        table: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SearchPayload {
+        query: String,
+        limit: Option<usize>,
+    }
+
+    Ok(match command {
+        CatalogRpcCommand::GetStatus => {
+            decode_empty_payload(body)?;
+            CatalogCommand::GetStatus
+        }
+        CatalogRpcCommand::SyncOpenMetadata => {
+            decode_empty_payload(body)?;
+            CatalogCommand::SyncOpenMetadata
+        }
+        CatalogRpcCommand::SyncConfluence => {
+            decode_empty_payload(body)?;
+            CatalogCommand::SyncConfluence
+        }
+        CatalogRpcCommand::SetToken => {
+            let payload: SetTokenPayload = decode_payload(body)?;
+            CatalogCommand::SetToken {
+                source: payload.source,
+                token: payload.token,
+            }
+        }
+        CatalogRpcCommand::DeleteToken => {
+            let payload: DeleteTokenPayload = decode_payload(body)?;
+            CatalogCommand::DeleteToken {
+                source: payload.source,
+            }
+        }
+        CatalogRpcCommand::LookupTable => {
+            let payload: LookupTablePayload = decode_payload(body)?;
+            CatalogCommand::LookupTable {
+                database: payload.database,
+                schema: payload.schema,
+                table: payload.table,
+            }
+        }
+        CatalogRpcCommand::Search => {
+            let payload: SearchPayload = decode_payload(body)?;
+            CatalogCommand::Search {
+                query: payload.query,
+                limit: payload.limit,
+            }
+        }
+        CatalogRpcCommand::ClearCache => {
+            decode_empty_payload(body)?;
+            CatalogCommand::ClearCache
         }
     })
 }

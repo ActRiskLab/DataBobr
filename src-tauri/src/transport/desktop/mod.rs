@@ -6,6 +6,7 @@ pub mod ai_approval_watcher;
 pub mod ai_commands;
 pub mod askpass;
 pub mod backup;
+pub mod catalog;
 pub mod chatgpt;
 pub mod clipboard_import;
 pub mod commands;
@@ -36,6 +37,7 @@ pub mod runtime;
 pub mod sandbox_protocol;
 pub mod saved_queries;
 pub mod schema_notes;
+pub mod shared_canvas;
 pub mod sql_file;
 pub mod sqlite_database;
 pub mod storage_location;
@@ -226,6 +228,17 @@ pub fn run(args: crate::cli::Args, log_buffer: crate::logger::SharedLogBuffer) {
             )
             .map_err(std::io::Error::other)?;
             app.manage(crate::runtime::lifecycle::start_approval_heartbeat(&bootstrapped.context));
+            {
+                let canvas_runtime = bootstrapped.context.clone();
+                let canvas_state = application_state.shared_canvas.clone();
+                let pipe_name =
+                    crate::shared_canvas::resolve_pipe_endpoint(canvas_runtime.paths.data_dir());
+                let _canvas_server = crate::shared_canvas::spawn_server(
+                    pipe_name,
+                    canvas_state,
+                    canvas_runtime.events.clone(),
+                );
+            }
             app.manage(bootstrapped.context);
 
             // Ensure replacement plugins are installed for any built-in
@@ -548,6 +561,17 @@ pub fn run(args: crate::cli::Args, log_buffer: crate::logger::SharedLogBuffer) {
             schema_notes::set_schema_note,
             schema_notes::set_schema_notes_ai_context,
             schema_notes::import_schema_notes,
+            shared_canvas::get_shared_canvas_state,
+            shared_canvas::update_shared_canvas_state,
+            shared_canvas::get_shared_canvas_info,
+            catalog::get_catalog_status,
+            catalog::sync_openmetadata_catalog,
+            catalog::sync_confluence_catalog,
+            catalog::set_catalog_token,
+            catalog::delete_catalog_token,
+            catalog::lookup_catalog_table,
+            catalog::search_catalog,
+            catalog::clear_catalog_cache,
             schema_notes::export_schema_notes,
             // Config
             config::get_schema_preference,

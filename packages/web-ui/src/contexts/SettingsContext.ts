@@ -90,6 +90,13 @@ export interface Settings {
     aiOllamaPort?: number;
     aiCustomOpenaiUrl?: string;
     aiCustomOpenaiModel?: string;
+    aiAllowTableDataSamples?: boolean;
+    aiAllowedHosts?: string[];
+    openmetadataUrl?: string;
+    openmetadataService?: string;
+    openmetadataDatabase?: string;
+    confluenceUrl?: string;
+    confluenceSpaces?: string[];
     autoCheckUpdatesOnStartup?: boolean;
     /** Last plugin release shown in a startup notification, keyed by plugin id. */
     notifiedPluginVersions?: Record<string, string>;
@@ -270,6 +277,13 @@ export const DEFAULT_SETTINGS: Settings = {
     aiOllamaPort: 11434,
     aiCustomOpenaiUrl: '',
     aiCustomOpenaiModel: '',
+    aiAllowTableDataSamples: false,
+    aiAllowedHosts: [],
+    openmetadataUrl: '',
+    openmetadataService: '',
+    openmetadataDatabase: '',
+    confluenceUrl: '',
+    confluenceSpaces: [],
     loggingEnabled: true,
     maxLogEntries: 1000,
     copyFormat: 'csv',

@@ -29,6 +29,7 @@ pub mod ai_schema_context_tests;
 pub mod application;
 pub mod askpass;
 pub mod backup;
+pub mod catalog_cache;
 pub mod chatgpt;
 pub mod cli;
 pub mod clipboard_import;
@@ -111,6 +112,7 @@ pub mod saved_query_folders_tests;
 pub mod schema_notes;
 #[cfg(test)]
 pub mod schema_notes_tests;
+pub mod shared_canvas;
 pub mod secret_store;
 pub mod sql_database_statements;
 pub mod sql_file;

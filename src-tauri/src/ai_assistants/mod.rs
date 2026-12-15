@@ -6,6 +6,7 @@ mod migration;
 mod recipe;
 
 pub use http::call;
+pub(crate) use http::validate_air_gap_endpoint;
 pub use install::{install, recover_installations, uninstall};
 pub use manifest::{
     destination, is_builtin, list_installed, parse_manifest, read_manifest, AssistantContract,

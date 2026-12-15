@@ -70,6 +70,7 @@ fn route(request: &mut HttpRequest, addr: std::net::SocketAddr) {
 #[tokio::test]
 async fn every_provider_generates_through_the_same_declarative_http_runtime() {
     for id in [
+        "glm-local",
         "openai",
         "anthropic",
         "ollama",
@@ -444,4 +445,40 @@ async fn overlapping_discoveries_merge_into_the_latest_cache_instead_of_an_old_s
         server_a.abort();
         server_b.abort();
     }
+}
+
+#[test]
+fn air_gap_endpoint_allows_local_intranet_and_blocks_public_cloud() {
+    for allowed in [
+        "http://127.0.0.1:8080/v1/chat/completions",
+        "http://localhost:11434/api/chat",
+        "http://[::1]:8080/v1/models",
+        "https://10.20.30.40:8443/v1",
+        "https://172.16.5.4/v1",
+        "https://192.168.1.50:8000/v1",
+        "http://glm-server/v1",
+        "https://llm.corp.internal/v1",
+        "https://openmetadata.bank.corp/api/v1",
+    ] {
+        validate_air_gap_endpoint(allowed, true, &[]).expect(allowed);
+    }
+
+    for blocked in [
+        "https://api.openai.com/v1/chat/completions",
+        "https://api.anthropic.com/v1/messages",
+        "https://openrouter.ai/api/v1/chat/completions",
+        "https://8.8.8.8/v1",
+    ] {
+        let err = validate_air_gap_endpoint(blocked, true, &[]).unwrap_err();
+        assert!(err.contains("offline/air-gap"), "{err}");
+    }
+
+    validate_air_gap_endpoint(
+        "https://llm.example.com/v1",
+        true,
+        &["llm.example.com".to_string()],
+    )
+    .expect("explicit allowlist permits host");
+    validate_air_gap_endpoint("https://api.openai.com/v1", false, &[])
+        .expect("online mode disables air-gap guard");
 }

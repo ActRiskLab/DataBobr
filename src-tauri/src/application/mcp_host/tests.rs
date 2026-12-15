@@ -77,3 +77,19 @@ fn claude_desktop_config_is_directly_under_the_os_claude_directory() {
         )
     );
 }
+
+#[test]
+fn lists_zcode_and_opencode_clients_and_detects_databobr_mcp_key() {
+    let clients = get_all_clients();
+    assert!(clients.iter().any(|c| c.id == "zcode" && c.name == "ZCode"));
+    assert!(clients.iter().any(|c| c.id == "opencode" && c.name == "OpenCode"));
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let cfg = temp_dir.path().join("mcp.json");
+    fs::write(
+        &cfg,
+        r#"{"mcpServers":{"databobr":{"command":"databobr.exe","args":["--mcp"]}}}"#,
+    )
+    .unwrap();
+    assert!(is_tabularis_in_mcp_servers(&cfg));
+}

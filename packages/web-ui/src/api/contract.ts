@@ -187,6 +187,114 @@ export interface UiStateExpectation {
 export type UiStateSetOutcome =
     {readonly applied: true} | {readonly applied: false; readonly current: unknown};
 
+export interface CanvasResultSummary {
+    columns: string[];
+    rowCount: number;
+    durationMs: number;
+    truncated: boolean;
+    previewRows: unknown[][];
+}
+
+export interface SharedCanvasState {
+    connectionId: string | null;
+    connectionName: string | null;
+    database: string | null;
+    title: string | null;
+    sql: string;
+    lastResult: CanvasResultSummary | null;
+    source: string;
+    updatedAt: string;
+}
+
+export interface SharedCanvasInfo {
+    pipeName: string;
+    sessionId: number;
+    userIdentity: string;
+    transport: string;
+}
+
+export interface UpdateSharedCanvasRequest {
+    connectionId?: string | null;
+    connectionName?: string | null;
+    database?: string | null;
+    title?: string | null;
+    sql?: string | null;
+    lastResult?: CanvasResultSummary | null;
+    source?: string | null;
+}
+
+export interface CatalogSourceStatus {
+    source: string;
+    status: string;
+    lastSyncedAt?: string;
+    lastError?: string;
+    entryCount: number;
+}
+
+export interface CatalogStatus {
+    cachePath: string;
+    sessionId: number;
+    openmetadata: CatalogSourceStatus;
+    confluence: CatalogSourceStatus;
+}
+
+export interface CachedColumnMetadata {
+    name: string;
+    dataType?: string;
+    description?: string;
+    tags: string[];
+}
+
+export interface CachedTableMetadata {
+    fqn: string;
+    databaseName: string;
+    schemaName: string;
+    tableName: string;
+    description?: string;
+    owners: string[];
+    tags: string[];
+    columns: CachedColumnMetadata[];
+    upstreamFqns: string[];
+    downstreamFqns: string[];
+    updatedAt: string;
+}
+
+export interface CachedGlossaryTerm {
+    fqn: string;
+    name: string;
+    displayName?: string;
+    description?: string;
+    synonyms: string[];
+    tags: string[];
+    updatedAt: string;
+}
+
+export interface CachedConfluenceDoc {
+    pageId: string;
+    spaceKey: string;
+    title: string;
+    url: string;
+    plainText: string;
+    labels: string[];
+    tableRefs: string[];
+    updatedAt: string;
+}
+
+export interface TableCatalogEnrichment {
+    table?: CachedTableMetadata;
+    glossaryTerms: CachedGlossaryTerm[];
+    confluenceDocs: CachedConfluenceDoc[];
+}
+
+export interface CatalogSearchHit {
+    kind: string;
+    title: string;
+    subtitle?: string;
+    snippet?: string;
+    tags: string[];
+    url?: string;
+}
+
 export interface ConnectionParameters {
     read_only?: boolean;
     /** Access mode policy for AI / MCP clients. `null` / omitted inherits global default. */
@@ -1788,6 +1896,37 @@ export interface CommandMap {
         'session'
     >;
     delete_ui_state: CommandDefinition<{key: string}, void, 'session'>;
+    get_shared_canvas_state: CommandDefinition<undefined, SharedCanvasState, 'database'>;
+    update_shared_canvas_state: CommandDefinition<
+        {request: UpdateSharedCanvasRequest},
+        SharedCanvasState,
+        'database'
+    >;
+    get_shared_canvas_info: CommandDefinition<undefined, SharedCanvasInfo, 'database'>;
+    get_catalog_status: CommandDefinition<undefined, CatalogStatus, 'database'>;
+    sync_openmetadata_catalog: CommandDefinition<undefined, CatalogSourceStatus, 'sensitive'>;
+    sync_confluence_catalog: CommandDefinition<undefined, CatalogSourceStatus, 'sensitive'>;
+    set_catalog_token: CommandDefinition<
+        {source: 'openmetadata' | 'confluence'; token: string},
+        void,
+        'local-admin'
+    >;
+    delete_catalog_token: CommandDefinition<
+        {source: 'openmetadata' | 'confluence'},
+        void,
+        'local-admin'
+    >;
+    lookup_catalog_table: CommandDefinition<
+        {database?: string | null; schema?: string | null; table: string},
+        TableCatalogEnrichment,
+        'database'
+    >;
+    search_catalog: CommandDefinition<
+        {query: string; limit?: number},
+        CatalogSearchHit[],
+        'database'
+    >;
+    clear_catalog_cache: CommandDefinition<undefined, CatalogStatus, 'local-admin'>;
 }
 
 export type CommandName = keyof CommandMap;

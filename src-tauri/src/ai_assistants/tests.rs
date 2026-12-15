@@ -25,6 +25,7 @@ fn archive(manifest: &Value, extra: Option<&str>) -> Vec<u8> {
 #[test]
 fn validates_every_provider_as_data_and_rejects_executable_extensions() {
     for id in [
+        "glm-local",
         "openai",
         "anthropic",
         "ollama",

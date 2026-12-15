@@ -2,7 +2,104 @@ use super::{read_manifest, recipe, AssistantManifest, Authentication, HttpReques
 use crate::{credential_cache::CredentialCache, runtime::RuntimeContext};
 use reqwest::Client;
 use serde_json::{json, Value};
+use std::net::{IpAddr, Ipv6Addr};
 use std::time::Duration;
+
+const AI_ALLOWED_HOSTS_ENV: &str = "DATABOBR_AI_ALLOWED_HOSTS";
+
+fn is_unique_local_v6(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xfe00) == 0xfc00
+}
+
+fn is_unicast_link_local_v6(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xffc0) == 0xfe80
+}
+
+fn env_allowed_hosts() -> Vec<String> {
+    std::env::var(AI_ALLOWED_HOSTS_ENV)
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn host_matches_allowlist(host: &str, allowed_hosts: &[String]) -> bool {
+    allowed_hosts.iter().any(|pattern| {
+        let p = pattern.trim().to_ascii_lowercase();
+        if p.is_empty() {
+            return false;
+        }
+        if let Some(suffix) = p.strip_prefix("*.") {
+            host == suffix || host.ends_with(&format!(".{suffix}"))
+        } else {
+            host == p
+        }
+    })
+}
+
+/// Enforces zero-cloud AI/catalog routing when DataBobr is in offline/air-gap mode.
+/// Permits loopback, RFC1918 private networks, IPv6 ULA/link-local, single-label
+/// intranet hostnames, internal corporate suffixes (`.local`, `.internal`, `.corp`,
+/// `.lan`, `.intranet`), and explicit allowlist entries.
+pub(crate) fn validate_air_gap_endpoint(
+    url: &str,
+    offline_mode: bool,
+    allowed_hosts: &[String],
+) -> Result<(), String> {
+    let parsed = url::Url::parse(url).map_err(|_| "Invalid AI assistant endpoint URL".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "Unsupported endpoint scheme '{}'; only http/https are permitted",
+            parsed.scheme()
+        ));
+    }
+    let Some(raw_host) = parsed.host_str() else {
+        return Err("Endpoint URL is missing a host".to_string());
+    };
+    if !offline_mode {
+        return Ok(());
+    }
+
+    let host = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") {
+        return Ok(());
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        let local = match ip {
+            IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+            IpAddr::V6(v6) => {
+                v6.is_loopback() || is_unique_local_v6(v6) || is_unicast_link_local_v6(v6)
+            }
+        };
+        if local {
+            return Ok(());
+        }
+    } else if !host.contains('.')
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".corp")
+        || host.ends_with(".lan")
+        || host.ends_with(".intranet")
+        || host.ends_with(".home.arpa")
+    {
+        return Ok(());
+    }
+
+    if host_matches_allowlist(&host, allowed_hosts) {
+        return Ok(());
+    }
+
+    Err(format!(
+        "Cloud AI endpoint '{host}' is blocked in DataBobr offline/air-gap mode. Configure a local/intranet endpoint (e.g. GLM 5.3 Flash) or add the host to aiAllowedHosts."
+    ))
+}
 
 pub async fn call(
     runtime: &RuntimeContext,
@@ -61,7 +158,16 @@ pub async fn call(
     let client = builder
         .build()
         .map_err(|_| "Could not build AI assistant HTTP client")?;
-    let operation = execute(&client, &manifest, &variables, key.as_deref(), method);
+    let mut allowed_hosts = config.ai_allowed_hosts.unwrap_or_default();
+    allowed_hosts.extend(env_allowed_hosts());
+    let operation = execute_with_allowed_hosts(
+        &client,
+        &manifest,
+        &variables,
+        key.as_deref(),
+        method,
+        &allowed_hosts,
+    );
     match crate::plugins::call_timeout::for_plugin(provider) {
         Some(timeout) => tokio::time::timeout(timeout, operation)
             .await
@@ -77,11 +183,23 @@ pub(crate) async fn execute(
     key: Option<&str>,
     method: &str,
 ) -> Result<Value, String> {
+    let allowed = env_allowed_hosts();
+    execute_with_allowed_hosts(client, manifest, variables, key, method, &allowed).await
+}
+
+async fn execute_with_allowed_hosts(
+    client: &Client,
+    manifest: &AssistantManifest,
+    variables: &Value,
+    key: Option<&str>,
+    method: &str,
+    allowed_hosts: &[String],
+) -> Result<Value, String> {
     match method {
         "generate" => {
             let mut last_error = "AI assistant has no generation request".to_string();
             for request in &manifest.ai_assistant.generate.requests {
-                match send(client, manifest, request, variables, key, true)
+                match send(client, manifest, request, variables, key, true, allowed_hosts)
                     .await
                     .and_then(|value| {
                         recipe::response_text(&value, &manifest.ai_assistant.generate.response)
@@ -105,14 +223,23 @@ pub(crate) async fn execute(
                     continue;
                 }
                 attempted = true;
-                let value =
-                    match send(client, manifest, &source.request, variables, key, false).await {
-                        Ok(value) => value,
-                        Err(error) => {
-                            last_error = error;
-                            continue;
-                        }
-                    };
+                let value = match send(
+                    client,
+                    manifest,
+                    &source.request,
+                    variables,
+                    key,
+                    false,
+                    allowed_hosts,
+                )
+                .await
+                {
+                    Ok(value) => value,
+                    Err(error) => {
+                        last_error = error;
+                        continue;
+                    }
+                };
                 let Some(items) = value.pointer(&source.items_path).and_then(Value::as_array)
                 else {
                     last_error = "AI assistant returned an invalid model catalog".into();
@@ -157,8 +284,14 @@ async fn send(
     variables: &Value,
     key: Option<&str>,
     post: bool,
+    allowed_hosts: &[String],
 ) -> Result<Value, String> {
     let url = recipe::request_url(&request.url, &request.append_path, variables)?;
+    validate_air_gap_endpoint(
+        url.as_str(),
+        crate::plugins::registry::is_offline_mode(),
+        allowed_hosts,
+    )?;
     let mut builder = if post {
         client.post(url)
     } else {

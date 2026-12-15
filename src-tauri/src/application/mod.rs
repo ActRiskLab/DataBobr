@@ -1,5 +1,6 @@
 pub mod ai;
 pub mod api;
+pub mod catalog;
 pub mod connection_files;
 pub mod connection_lifecycle;
 pub mod connections;
@@ -34,6 +35,7 @@ pub mod routine_debug;
 mod schema_changes;
 pub mod schema_notes;
 pub mod secret_redaction;
+pub mod shared_canvas;
 pub mod table_row_transfers;
 pub mod table_transfers;
 pub mod themes;

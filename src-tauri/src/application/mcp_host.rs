@@ -140,7 +140,12 @@ fn install_config_blocking(client_id: &str) -> Result<String, String> {
     if config.get("mcpServers").is_none() {
         config["mcpServers"] = json!({});
     }
-    config["mcpServers"]["tabularis"] = json!({
+    let server_key = if matches!(client.id, "zcode" | "opencode") {
+        "databobr"
+    } else {
+        "tabularis"
+    };
+    config["mcpServers"][server_key] = json!({
         "command": executable,
         "args": ["--mcp"]
     });
@@ -205,6 +210,22 @@ fn get_all_clients() -> Vec<McpClient> {
                 .map(|base| base.home_dir().join(".gemini/antigravity/mcp_config.json")),
             client_type: "file",
         },
+        McpClient {
+            id: "zcode",
+            name: "ZCode",
+            config_path: base
+                .as_ref()
+                .map(|base| base.home_dir().join(".zcode/mcp.json")),
+            client_type: "file",
+        },
+        McpClient {
+            id: "opencode",
+            name: "OpenCode",
+            config_path: base
+                .as_ref()
+                .map(|base| base.home_dir().join(".config/opencode/mcp.json")),
+            client_type: "file",
+        },
     ]
 }
 
@@ -216,7 +237,9 @@ fn is_tabularis_in_mcp_servers(path: &PathBuf) -> bool {
         .ok()
         .and_then(|content| serde_json::from_str::<Value>(&content).ok())
         .and_then(|config| config.get("mcpServers").cloned())
-        .is_some_and(|servers| servers.get("tabularis").is_some())
+        .is_some_and(|servers| {
+            servers.get("tabularis").is_some() || servers.get("databobr").is_some()
+        })
 }
 
 fn is_command_client_installed(path: &PathBuf) -> bool {

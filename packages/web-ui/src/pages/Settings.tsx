@@ -19,6 +19,7 @@ import {
     FolderCog,
     Network,
     Code2,
+    BookMarked,
 } from 'lucide-react';
 import clsx from 'clsx';
 import {ConfigJsonModal} from '@/components/modals/ConfigJsonModal';
@@ -27,6 +28,7 @@ import {PrivacyTab} from '@/components/settings/PrivacyTab';
 import {AppearanceTab} from '@/components/settings/AppearanceTab';
 import {LocalizationTab} from '@/components/settings/LocalizationTab';
 import {AiTab} from '@/components/settings/AiTab';
+import {CatalogTab} from '@/components/settings/CatalogTab';
 import {LogsTab} from '@/components/settings/LogsTab';
 import {ShortcutsTab} from '@/components/settings/ShortcutsTab';
 import {PluginsTab} from '@/components/settings/PluginsTab';
@@ -62,6 +64,7 @@ type SettingsTab =
     | 'localization'
     | 'ai'
     | 'ai-activity'
+    | 'catalogs'
     | 'logs'
     | 'shortcuts'
     | 'plugins'
@@ -92,6 +95,7 @@ const TAB_ITEMS: Array<{
     {id: 'localization', icon: Languages, labelKey: 'settings.localization'},
     {id: 'ai', icon: Sparkles, labelKey: 'settings.ai.tab'},
     {id: 'ai-activity', icon: Shield, labelKey: 'settings.aiActivity'},
+    {id: 'catalogs', icon: BookMarked, labelKey: 'settings.catalogs.tab'},
     {id: 'logs', icon: ScrollText, labelKey: 'settings.logs'},
     {id: 'shortcuts', icon: Keyboard, labelKey: 'settings.shortcuts.title'},
     {id: 'info', icon: Info, labelKey: 'settings.info'},
@@ -117,6 +121,7 @@ const TAB_COMPONENTS: Partial<Record<SettingsTab, React.ComponentType>> = {
     localization: LocalizationTab,
     ai: AiTab,
     'ai-activity': AiActivityPanel,
+    catalogs: CatalogTab,
     logs: LogsTab,
     shortcuts: ShortcutsTab,
     plugins: PluginsTab,

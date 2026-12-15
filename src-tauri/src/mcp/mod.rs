@@ -792,6 +792,45 @@ fn handle_list_tools(config: &AppConfig) -> Result<Value, JsonRpcError> {
                 "required": ["connection_id", "query"]
             }),
         },
+        Tool {
+            name: "get_canvas_state".to_string(),
+            description: Some("Read the active SQL editor Shared Canvas state (current SQL text, connection, database, and last result summary) from the running DataBobr GUI over the per-session Named Pipe.".to_string()),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "output_format": output_format_schema(default_output_format)
+                }
+            }),
+        },
+        Tool {
+            name: "push_to_canvas".to_string(),
+            description: Some("Push SQL query text (and optional connection/database/title metadata) to the active DataBobr GUI Shared Canvas over the per-session Named Pipe without executing it.".to_string()),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "sql": { "type": "string", "description": "SQL text to display in the Shared Canvas" },
+                    "connection_id": { "type": "string", "description": "Optional connection ID" },
+                    "connection_name": { "type": "string", "description": "Optional connection name" },
+                    "database": { "type": "string", "description": "Optional database name" },
+                    "title": { "type": "string", "description": "Optional query/tab title" },
+                    "output_format": output_format_schema(default_output_format)
+                },
+                "required": ["sql"]
+            }),
+        },
+        Tool {
+            name: "search_catalog".to_string(),
+            description: Some("Search cached corporate metadata from OpenMetadata (tables, glossary terms, tags) and Confluence documentation offline in the per-session SQLite cache.".to_string()),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Keyword, table name, tag, or business term to search for" },
+                    "limit": { "type": "integer", "description": "Maximum number of hits to return (1-50, default 15)" },
+                    "output_format": output_format_schema(default_output_format)
+                },
+                "required": ["query"]
+            }),
+        },
     ];
 
     Ok(json!({
@@ -927,6 +966,20 @@ async fn dispatch_tool(
             let args = require_args(args)?;
             let format = requested_output_format(Some(args), config)?;
             tool_run_query(args, config, session_id, audit, format).await
+        }
+        "get_canvas_state" => {
+            let format = requested_output_format(args, config)?;
+            tool_get_canvas_state(format).await
+        }
+        "push_to_canvas" => {
+            let args = require_args(args)?;
+            let format = requested_output_format(Some(args), config)?;
+            tool_push_to_canvas(args, format).await
+        }
+        "search_catalog" => {
+            let args = require_args(args)?;
+            let format = requested_output_format(Some(args), config)?;
+            tool_search_catalog(args, format).await
         }
         _ => Err(JsonRpcError {
             code: -32601,
@@ -1131,18 +1184,33 @@ async fn tool_describe_table(
     // Run the three metadata fetches concurrently so a slow driver costs one
     // round-trip's worth of latency, not three (and at most one call timeout
     // rather than three sequential ones blocking the MCP request loop).
-    let (columns, foreign_keys, indexes) = tokio::join!(
+    let (columns, foreign_keys, indexes, catalog_enrichment) = tokio::join!(
         driver.get_columns(&db_params, table_name, effective_schema),
         driver.get_foreign_keys(&db_params, table_name, effective_schema),
         driver.get_indexes(&db_params, table_name, effective_schema),
+        crate::catalog_cache::lookup_table(database, effective_schema, table_name),
     );
 
-    let result = json!({
+    let mut result = json!({
         "table": table_name,
         "columns": columns.map_err(|e| JsonRpcError { code: -32000, message: e, data: None })?,
         "foreign_keys": foreign_keys.map_err(|e| JsonRpcError { code: -32000, message: e, data: None })?,
         "indexes": indexes.map_err(|e| JsonRpcError { code: -32000, message: e, data: None })?
     });
+
+    if let Ok(enrichment) = catalog_enrichment {
+        let has_catalog = enrichment.table.is_some()
+            || !enrichment.glossary_terms.is_empty()
+            || !enrichment.confluence_docs.is_empty();
+        if has_catalog {
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert(
+                    "catalog_metadata".to_string(),
+                    serde_json::to_value(enrichment).unwrap_or(Value::Null),
+                );
+            }
+        }
+    }
 
     tool_result(&result, format)
 }
@@ -1396,6 +1464,13 @@ async fn tool_run_query(
                 data: None,
             });
         }
+        // Best-effort instant notification over Named Pipe Shared Canvas so
+        // the GUI opens the approval modal immediately without waiting on FS polling.
+        let _ = crate::shared_canvas::notify_approval_over_pipe(
+            &paths::get_app_data_dir(),
+            &pending,
+        )
+        .await;
 
         match ai_approval::poll_decision_with_liveness(
             &approval_id,
@@ -1529,5 +1604,112 @@ async fn tool_run_query(
 
     audit.rows = Some(result.rows.len());
 
+    // Best-effort publish of executed SQL + bounded preview to Shared Canvas pipe.
+    let preview_rows = result.rows.iter().take(5).cloned().collect::<Vec<_>>();
+    let canvas_update = crate::shared_canvas::UpdateSharedCanvasRequest {
+        connection_id: Some(conn.id.clone()),
+        connection_name: Some(conn.name.clone()),
+        database: database.map(str::to_string),
+        title: None,
+        sql: Some(effective_query.clone()),
+        last_result: Some(crate::shared_canvas::CanvasResultSummary {
+            columns: result.columns.clone(),
+            row_count: result.rows.len(),
+            duration_ms: 0,
+            truncated: result.truncated || result.rows.len() > 5,
+            preview_rows,
+        }),
+        source: Some("mcp".to_string()),
+    };
+    let _ = crate::shared_canvas::publish_result_over_pipe(
+        &paths::get_app_data_dir(),
+        &canvas_update,
+    )
+    .await;
+
     tool_result(&result, format)
+}
+
+async fn tool_get_canvas_state(format: ToolOutputFormat) -> Result<Value, JsonRpcError> {
+    let state = crate::shared_canvas::get_canvas_state_over_pipe(&paths::get_app_data_dir())
+        .await
+        .map_err(|message| JsonRpcError {
+            code: -32000,
+            message,
+            data: None,
+        })?;
+    tool_result(&state, format)
+}
+
+async fn tool_push_to_canvas(
+    args: &serde_json::Map<String, Value>,
+    format: ToolOutputFormat,
+) -> Result<Value, JsonRpcError> {
+    let sql = args
+        .get("sql")
+        .and_then(Value::as_str)
+        .ok_or(JsonRpcError {
+            code: -32602,
+            message: "Missing sql".to_string(),
+            data: None,
+        })?
+        .to_string();
+    let req = crate::shared_canvas::UpdateSharedCanvasRequest {
+        connection_id: args
+            .get("connection_id")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        connection_name: args
+            .get("connection_name")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        database: args
+            .get("database")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        title: args
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        sql: Some(sql),
+        last_result: None,
+        source: Some("mcp".to_string()),
+    };
+    let updated =
+        crate::shared_canvas::push_sql_to_canvas_over_pipe(&paths::get_app_data_dir(), &req)
+            .await
+            .map_err(|message| JsonRpcError {
+                code: -32000,
+                message,
+                data: None,
+            })?;
+    tool_result(&updated, format)
+}
+
+async fn tool_search_catalog(
+    args: &serde_json::Map<String, Value>,
+    format: ToolOutputFormat,
+) -> Result<Value, JsonRpcError> {
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .ok_or(JsonRpcError {
+            code: -32602,
+            message: "Missing query".to_string(),
+            data: None,
+        })?;
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(15);
+
+    let hits = crate::catalog_cache::search_catalog(query, limit)
+        .await
+        .map_err(|message| JsonRpcError {
+            code: -32000,
+            message,
+            data: None,
+        })?;
+    tool_result(&json!(hits), format)
 }

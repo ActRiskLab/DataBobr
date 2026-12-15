@@ -475,20 +475,29 @@ pub async fn suggest_table_name_with_runtime(
     log::info!("Suggesting table name using AI provider: {}", req.provider);
 
     let resolved_model = resolve_model(runtime, cache, &req.provider, &req.model).await?;
+    let allow_samples = crate::application::persistence::load_config(runtime)
+        .ai_allow_table_data_samples
+        .unwrap_or(false);
 
-    let sample_preview = req
-        .sample_rows
-        .iter()
-        .take(3)
-        .map(|r| r.join(", "))
-        .collect::<Vec<_>>()
-        .join(" | ");
-
-    let prompt = format!(
-        "Given these column names: [{}] and sample data: [{}], suggest a concise snake_case table name that describes this data. Reply with only the table name, nothing else.",
-        req.headers.join(", "),
-        sample_preview
-    );
+    let prompt = if allow_samples && !req.sample_rows.is_empty() {
+        let sample_preview = req
+            .sample_rows
+            .iter()
+            .take(3)
+            .map(|r| r.join(", "))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        format!(
+            "Given these column names: [{}] and sample data: [{}], suggest a concise snake_case table name that describes this data. Reply with only the table name, nothing else.",
+            req.headers.join(", "),
+            sample_preview
+        )
+    } else {
+        format!(
+            "Given these column names: [{}], suggest a concise snake_case table name that describes this table (row values omitted by privacy policy). Reply with only the table name, nothing else.",
+            req.headers.join(", ")
+        )
+    };
 
     let gen_req = AiGenerateRequest {
         provider: req.provider.clone(),

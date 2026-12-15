@@ -140,6 +140,27 @@ pub struct AppConfig {
     pub ai_ollama_port: Option<u16>,
     pub ai_custom_openai_url: Option<String>,
     pub ai_custom_openai_model: Option<String>,
+    /// Opt-in flag allowing sample table rows in AI naming prompts. Defaults to `false` (schema-only).
+    #[serde(default)]
+    pub ai_allow_table_data_samples: Option<bool>,
+    /// Optional host allowlist for AI / corporate catalog HTTP endpoints in offline mode.
+    #[serde(default)]
+    pub ai_allowed_hosts: Option<Vec<String>>,
+    /// Corporate OpenMetadata base URL (e.g. `http://openmetadata.internal:8585`).
+    #[serde(default)]
+    pub openmetadata_url: Option<String>,
+    /// Optional OpenMetadata service filter used during sync.
+    #[serde(default)]
+    pub openmetadata_service: Option<String>,
+    /// Optional OpenMetadata database FQN/name filter used during sync.
+    #[serde(default)]
+    pub openmetadata_database: Option<String>,
+    /// Corporate Atlassian Confluence base URL (e.g. `https://confluence.corp`).
+    #[serde(default)]
+    pub confluence_url: Option<String>,
+    /// Confluence space keys to index into the local per-session cache.
+    #[serde(default)]
+    pub confluence_spaces: Option<Vec<String>>,
     pub check_for_updates: Option<bool>,
     pub auto_check_updates_on_startup: Option<bool>,
     pub last_dismissed_version: Option<String>,

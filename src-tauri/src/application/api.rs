@@ -244,6 +244,18 @@ pub trait ApplicationApi: Send + Sync {
         context: ApplicationRequestContext,
         command: ui_state::UiStateCommand,
     ) -> Result<Value, ApplicationError>;
+
+    async fn execute_shared_canvas_command(
+        &self,
+        context: ApplicationRequestContext,
+        command: super::shared_canvas::SharedCanvasCommand,
+    ) -> Result<Value, ApplicationError>;
+
+    async fn execute_catalog_command(
+        &self,
+        context: ApplicationRequestContext,
+        command: super::catalog::CatalogCommand,
+    ) -> Result<Value, ApplicationError>;
 }
 
 pub struct RuntimeApplicationApi {
@@ -573,6 +585,26 @@ impl ApplicationApi for RuntimeApplicationApi {
         command: ui_state::UiStateCommand,
     ) -> Result<Value, ApplicationError> {
         ui_state::execute(&self.runtime, command)
+            .await
+            .map_err(ApplicationError::new)
+    }
+
+    async fn execute_shared_canvas_command(
+        &self,
+        _context: ApplicationRequestContext,
+        command: super::shared_canvas::SharedCanvasCommand,
+    ) -> Result<Value, ApplicationError> {
+        super::shared_canvas::execute(&self.runtime, &self.state, command)
+            .await
+            .map_err(ApplicationError::new)
+    }
+
+    async fn execute_catalog_command(
+        &self,
+        _context: ApplicationRequestContext,
+        command: super::catalog::CatalogCommand,
+    ) -> Result<Value, ApplicationError> {
+        super::catalog::execute(&self.runtime, command)
             .await
             .map_err(ApplicationError::new)
     }

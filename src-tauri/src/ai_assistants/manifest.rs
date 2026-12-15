@@ -232,6 +232,7 @@ pub fn list_installed(root: &Path) -> Vec<AssistantManifest> {
 }
 
 pub const BUILTIN_IDS: &[&str] = &[
+    "glm-local",
     "openai",
     "anthropic",
     "ollama",
@@ -248,6 +249,9 @@ pub fn is_builtin(id: &str) -> bool {
 
 fn builtin_manifest(id: &str) -> Option<Result<AssistantManifest, String>> {
     let source: &[u8] = match id {
+        "glm-local" => {
+            include_bytes!("../../../plugins/ai-assistants/packages/glm-local/.tabularium")
+        }
         "openai" => include_bytes!("../../../plugins/ai-assistants/packages/openai/.tabularium"),
         "anthropic" => {
             include_bytes!("../../../plugins/ai-assistants/packages/anthropic/.tabularium")

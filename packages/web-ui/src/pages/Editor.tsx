@@ -2,6 +2,7 @@ import {toErrorMessage} from '@/utils/errors';
 import {Select} from '@/components/ui/Select';
 import {useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useId} from 'react';
 import {useAutoRefresh} from '@/hooks/useAutoRefresh';
+import {useSharedCanvas} from '@/hooks/useSharedCanvas';
 import {hasPendingTableEdits, reloadDiscardsEdits, tableRefreshIdentity} from '@/utils/autoRefresh';
 import {useLocation, useNavigate} from 'react-router-dom';
 import {useTranslation} from 'react-i18next';
@@ -692,6 +693,14 @@ export const Editor = ({commandScopeId}: EditorProps) => {
         resolve: resolveDangerousQuery,
     } = useQueryGuards(activeConnectionId);
     const guardProductionWrite = useProductionGuard();
+    const {incomingCanvas, dismissIncoming} = useSharedCanvas({
+        connectionId: activeConnectionId ?? null,
+        connectionName: activeConnectionName ?? null,
+        database: activeDatabaseName ?? null,
+        title: activeTab?.title ?? null,
+        sql: activeTab && activeTab.type !== 'table' ? (activeTab.query ?? '') : null,
+        enabled: !!activeTab && activeTab.type === 'console',
+    });
     const tabSwitcher = useTabSwitcher({
         tabs,
         activeTabId,
@@ -7028,6 +7037,46 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                             )}
                         </div>
                     )}
+                </div>
+            )}
+
+            {incomingCanvas && (
+                <div className="mx-3 mt-2 mb-1 flex items-center justify-between gap-3 rounded border border-default bg-elevated px-3 py-2 text-xs text-secondary">
+                    <div className="min-w-0 flex-1 truncate">
+                        <span className="font-medium text-primary">
+                            {t('editor.sharedCanvasIncoming', {
+                                defaultValue: 'Shared Canvas update from MCP',
+                            })}
+                        </span>
+                        {incomingCanvas.connectionName ? ` (${incomingCanvas.connectionName})` : ''}
+                        {': '}
+                        <span className="font-mono text-muted">{incomingCanvas.sql}</span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                        <button
+                            type="button"
+                            onClick={() => {
+                                addTab({
+                                    type: 'console',
+                                    title: incomingCanvas.title || 'MCP Canvas',
+                                    query: incomingCanvas.sql,
+                                    connectionId:
+                                        incomingCanvas.connectionId ?? activeConnectionId ?? undefined,
+                                });
+                                dismissIncoming();
+                            }}
+                            className="rounded bg-accent-primary px-2.5 py-1 text-xs font-medium text-on-accent hover:opacity-90"
+                        >
+                            {t('editor.loadIntoTab', {defaultValue: 'Load into tab'})}
+                        </button>
+                        <button
+                            type="button"
+                            onClick={dismissIncoming}
+                            className="rounded border border-default px-2 py-1 text-xs text-secondary hover:text-primary"
+                        >
+                            {t('common.dismiss', {defaultValue: 'Dismiss'})}
+                        </button>
+                    </div>
                 </div>
             )}
 

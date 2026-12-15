@@ -59,7 +59,9 @@ pub(super) fn access(command: RpcCommand) -> ManagedAccess {
         | RpcCommand::Notebook(_)
         | RpcCommand::Plugin(_)
         | RpcCommand::Operational(_)
-        | RpcCommand::McpHost(_) => Unrestricted,
+        | RpcCommand::McpHost(_)
+        | RpcCommand::SharedCanvas(_)
+        | RpcCommand::Catalog(_) => Unrestricted,
     }
 }
 

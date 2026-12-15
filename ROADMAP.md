@@ -21,18 +21,18 @@
 **Цель:** реализовать модель 4 режимов доступа, адаптировать драйверы под корпоративные СУБД и обеспечить строгую per-user изоляцию в Windows Multi-User RDP.
 
 1. **Движок 4 режимов доступа (`src-tauri/` + `packages/web-ui/`):**
-   - AST-парсер и классификатор SQL-стейтментов (`SELECT` / `EXPLAIN` / `TEMP` / `DDL` / `DML`).
-   - Реализация `read_only` (AST + `BEGIN TRANSACTION READ ONLY`, запрет `TEMP`/`sandbox_*`).
-   - Реализация `sandbox_write` (чтение везде + whitelist схем `sandbox_*` и `TEMP`/`#temp`).
-   - Реализация `approve_for_me` + **GUI Approval Modal** для небезопасных операций вне `sandbox_*`.
-   - Реализация `full_access` + корпоративный флаг политики `allow_mcp_full_access: false` для production MCP.
+   - [x] AST-парсер и классификатор SQL-стейтментов (`SELECT` / `EXPLAIN` / `TEMP` / `DDL` / `DML`).
+   - [x] Реализация `read_only` (AST + `BEGIN TRANSACTION READ ONLY` / `ROLLBACK` для SQL Server/DuckDB, запрет `TEMP`/`sandbox_*`).
+   - [x] Реализация `sandbox_write` (чтение везде + whitelist схем `sandbox_*` и `TEMP`/`#temp`).
+   - [x] Реализация `approve_for_me` + **GUI Approval Modal** для небезопасных операций вне `sandbox_*`.
+   - [x] Реализация `full_access` + корпоративный флаг политики `allow_mcp_full_access: false` для production MCP и UI-настройки режимов доступа.
 2. **Адаптация драйверов (`plugins/drivers/`):**
-   - `greenplum`: поддержка Greenplum 6 & 7 (корректная интроспекция системных каталогов PG 9.4/12, сегментов `gp_segment_configuration`, ключей распределения `DISTRIBUTED BY`, партиций и AO/CO таблиц).
-   - `sqlserver`: жёсткое отключение Windows Integrated Auth (Kerberos/NTLM/SSPI) в конфигурации и UI/драйвере; принудительная поддержка SQL Auth + TLS (с корпоративными корневыми сертификатами / air-gap CA store).
-   - `duckdb`: интеграция как локального кэша результатов и прослойки для локальных аналитических таблиц.
+   - [x] `greenplum`: поддержка Greenplum 6 & 7 (корректная интроспекция системных каталогов PG 9.4/12, сегментов `gp_segment_configuration`, ключей распределения `DISTRIBUTED BY`, партиций и AO/CO таблиц).
+   - [x] `sqlserver`: жёсткое отключение Windows Integrated Auth (Kerberos/NTLM/SSPI) в конфигурации и UI/драйвере; принудительная поддержка SQL Auth + TLS.
+   - [x] `duckdb`: удаление облачного MotherDuck, read-only режим `execute_read_only_query` и интеграция как локального кэша результатов и прослойки для локальных аналитических таблиц.
 3. **RDP Multi-User изоляция и Shared Canvas:**
-   - Named Pipe транспорт (`\\.\pipe\databobr-<user-sid>-<session-id>-...`) вместо локальных TCP-портов для Shared Canvas.
-   - Разделение пользовательских профилей, кэша и секретов в пределах RDP-сессии.
+   - [x] Named Pipe транспорт (`\\.\pipe\databobr-<user-sid>-<session-id>-canvas`) вместо локальных TCP-портов для Shared Canvas.
+   - [x] Разделение пользовательских профилей, кэша каталогов и секретов в пределах RDP-сессии.
 
 ---
 
@@ -41,14 +41,14 @@
 **Цель:** подключить локальную модель и внешних CLI-агентов без утечки данных вовне, а также интегрировать корпоративный контекст метаданных.
 
 1. **MCP-сервер (`--mcp`) и `ZCode` / `OpenCode`:**
-   - Режим запуска бинарника/сервера `--mcp` (stdio) с пробросом контекста и операций в активную GUI-сессию через Named Pipe Shared Canvas.
-   - Обязательное соблюдение выбранного режима доступа (4 режима) для каждого MCP-инструмента и маршрутизация `approve_for_me` в GUI Approval Modal.
+   - [x] Режим запуска бинарника/сервера `--mcp` (stdio) с пробросом контекста и операций в активную GUI-сессию через Named Pipe Shared Canvas (`get_canvas_state`, `push_to_canvas`, регистрация `zcode`/`opencode`).
+   - [x] Обязательное соблюдение выбранного режима доступа (4 режима) для каждого MCP-инструмента и мгновенное уведомление GUI Approval Modal для `approve_for_me` через Named Pipe.
 2. **Локальный AI-провайдер (`GLM 5.3 Flash`):**
-   - Коннектор к локальному OpenAI-compatible endpoint без cloud fallback.
-   - Контекстная подсказка схемы с учётом ограничений прав и без отправки чувствительных данных таблиц без разрешения пользователя.
+   - [x] Коннектор к локальному OpenAI-compatible endpoint (`glm-local`) и проверка zero-cloud `validate_air_gap_endpoint` без cloud fallback в offline-режиме.
+   - [x] Контекстная подсказка схемы (`enrich_prompt_with_catalog`) с защитой `ai_allow_table_data_samples: false` по умолчанию (без отправки строк таблиц без явного разрешения пользователя).
 3. **Интеграция с OpenMetadata и Atlassian Confluence:**
-   - Синхронизация и локальное кэширование описаний таблиц/колонок, владельцев, тегов и ссылок на страницы Confluence в DuckDB/SQLite.
-   - Работа в offline/degraded-режиме по локальному кэшу при отсутствии доступа к серверам каталогов.
+   - [x] Синхронизация и локальное кэширование описаний таблиц/колонок, владельцев, тегов, lineage, глоссария и страниц Confluence в per-session SQLite (`catalog_cache.sqlite`), UI-вкладка `Catalogs`, обогащение MCP `describe_table` и инструмент `search_catalog`.
+   - [x] Работа в offline/degraded-режиме по локальному кэшу при отсутствии доступа к серверам каталогов с сохранением кэшированных записей.
 
 ---
 

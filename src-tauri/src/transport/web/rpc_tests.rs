@@ -568,6 +568,24 @@ impl ApplicationApi for FixtureApplication {
         self.record(context).await;
         Ok(Value::String(format!("{command:?}")))
     }
+
+    async fn execute_shared_canvas_command(
+        &self,
+        context: ApplicationRequestContext,
+        command: crate::application::shared_canvas::SharedCanvasCommand,
+    ) -> Result<Value, ApplicationError> {
+        self.record(context).await;
+        Ok(Value::String(format!("{command:?}")))
+    }
+
+    async fn execute_catalog_command(
+        &self,
+        context: ApplicationRequestContext,
+        command: crate::application::catalog::CatalogCommand,
+    ) -> Result<Value, ApplicationError> {
+        self.record(context).await;
+        Ok(Value::String(format!("{command:?}")))
+    }
 }
 
 pub(super) fn json_headers() -> HeaderMap {
