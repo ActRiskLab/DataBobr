@@ -295,6 +295,162 @@ export interface CatalogSearchHit {
     url?: string;
 }
 
+export type AgentPhase =
+    | 'idle'
+    | 'discovering'
+    | 'sizing'
+    | 'probing'
+    | 'awaiting_user'
+    | 'executing'
+    | 'auditing'
+    | 'completed'
+    | 'cancelled'
+    | 'error';
+
+export type VolumeTier = 'small' | 'medium' | 'large' | 'unknown';
+
+export interface TableSizeEstimate {
+    table: string;
+    approximateRows?: number;
+    isPartitioned: boolean;
+    partitionHint?: string;
+}
+
+export interface VolumeAssessment {
+    tier: VolumeTier;
+    estimatedRows?: number;
+    estimatedCost?: number;
+    hasFullScanWarning: boolean;
+    hasMotionWarning: boolean;
+    hasPartitionFilter: boolean;
+    hasRowLimit: boolean;
+    tables: TableSizeEstimate[];
+    warnings: string[];
+    recommendedScopeHint?: string;
+    explainExcerpt?: string;
+}
+
+export interface AgentQuestionOption {
+    label: string;
+    value: string;
+    description?: string;
+}
+
+export interface AgentQuestionItem {
+    id: string;
+    prompt: string;
+    options: AgentQuestionOption[];
+    allowFreeText: boolean;
+}
+
+export interface AgentPendingQuestion {
+    questionId: string;
+    summary: string;
+    hypothesis?: string;
+    questions: AgentQuestionItem[];
+    toolCallId?: string;
+}
+
+export interface ColumnQualityMetric {
+    column: string;
+    nonNullCount: number;
+    nullCount: number;
+    nonNullPct: number;
+    emptyPct?: number;
+    distinctCount?: number;
+    minValue?: string;
+    maxValue?: string;
+    catalogDescription?: string;
+    catalogTags: string[];
+    suggestedCriticality: 'critical' | 'review' | 'optional' | string;
+    rationale: string;
+}
+
+export interface JoinAuditMetric {
+    baseRows: number;
+    resultRows: number;
+    fanOutRatio: number;
+    unmatchedPct?: number;
+    warnings: string[];
+}
+
+export interface DqReport {
+    targetLabel: string;
+    rowCount: number;
+    sampledScope?: string;
+    keyColumns: string[];
+    duplicateKeyGroups?: number;
+    columns: ColumnQualityMetric[];
+    joinAudit?: JoinAuditMetric;
+    criticalityIdeas: string[];
+}
+
+export interface SqlProposal {
+    id: string;
+    title: string;
+    sql: string;
+    targetKind: 'canvas' | 'linked_file' | string;
+    folderId?: string;
+    relativePath?: string;
+    expectedVersion?: string;
+    originalContent?: string;
+    updatedContent?: string;
+}
+
+export interface AgentToolStep {
+    id: string;
+    toolName: string;
+    phase: AgentPhase;
+    status: string;
+    summary: string;
+    sql?: string;
+    durationMs: number;
+    payload?: unknown;
+}
+
+export interface AgentMessage {
+    id: string;
+    role: 'user' | 'assistant' | 'system' | string;
+    content: string;
+    createdAt: string;
+    steps: AgentToolStep[];
+}
+
+export interface AgentSessionSummary {
+    id: string;
+    title: string;
+    connectionId?: string;
+    connectionName?: string;
+    database?: string;
+    schema?: string;
+    rawDataMode: boolean;
+    phase: AgentPhase;
+    createdAt: string;
+    updatedAt: string;
+}
+
+export interface AgentSession extends AgentSessionSummary {
+    messages: AgentMessage[];
+    pendingQuestion?: AgentPendingQuestion;
+    latestSizing?: VolumeAssessment;
+    latestDqReport?: DqReport;
+    latestSqlProposal?: SqlProposal;
+    sqlProposals?: SqlProposal[];
+}
+
+export interface AgentStreamEvent {
+    sessionId: string;
+    kind: string;
+    phase: AgentPhase;
+    step?: AgentToolStep;
+    message?: AgentMessage;
+    pendingQuestion?: AgentPendingQuestion;
+    sizing?: VolumeAssessment;
+    dqReport?: DqReport;
+    sqlProposal?: SqlProposal;
+    error?: string;
+}
+
 export interface ConnectionParameters {
     read_only?: boolean;
     /** Access mode policy for AI / MCP clients. `null` / omitted inherits global default. */
@@ -1927,6 +2083,62 @@ export interface CommandMap {
         'database'
     >;
     clear_catalog_cache: CommandDefinition<undefined, CatalogStatus, 'local-admin'>;
+    agent_list_sessions: CommandDefinition<
+        {connectionId?: string | null} | undefined,
+        AgentSessionSummary[],
+        'database'
+    >;
+    agent_create_session: CommandDefinition<
+        {
+            title?: string | null;
+            connectionId?: string | null;
+            connectionName?: string | null;
+            database?: string | null;
+            schema?: string | null;
+        },
+        AgentSession,
+        'database'
+    >;
+    agent_get_session: CommandDefinition<{sessionId: string}, AgentSession, 'database'>;
+    agent_delete_session: CommandDefinition<{sessionId: string}, void, 'database'>;
+    agent_send_message: CommandDefinition<
+        {
+            sessionId: string;
+            content: string;
+            connectionId?: string | null;
+            connectionName?: string | null;
+            database?: string | null;
+            schema?: string | null;
+        },
+        AgentSession,
+        'sensitive'
+    >;
+    agent_answer_question: CommandDefinition<
+        {
+            sessionId: string;
+            questionId: string;
+            answers: Record<string, string>;
+            freeText?: string | null;
+        },
+        AgentSession,
+        'sensitive'
+    >;
+    agent_cancel_run: CommandDefinition<{sessionId: string}, void, 'database'>;
+    agent_set_raw_data_mode: CommandDefinition<
+        {sessionId: string; enabled: boolean},
+        AgentSession,
+        'database'
+    >;
+    agent_apply_script_diff: CommandDefinition<
+        {
+            folderId: string;
+            relativePath: string;
+            expectedVersion: string;
+            updatedContent: string;
+        },
+        {version: string},
+        'local-admin'
+    >;
 }
 
 export type CommandName = keyof CommandMap;

@@ -24,6 +24,12 @@ export const RightSidebarProvider = ({children}: {children: ReactNode}) => {
         setIsOpen(true);
     }, []);
 
+    const openAgent = useCallback(() => {
+        setHasDraft(false);
+        setActivePanel('agent');
+        setIsOpen(true);
+    }, []);
+
     const updateRowEditorData = useCallback((data: Partial<RowEditorPanelData>) => {
         setRowEditorData((prev) => {
             if (!prev) return null;
@@ -55,6 +61,7 @@ export const RightSidebarProvider = ({children}: {children: ReactNode}) => {
             isPinned,
             hasDraft,
             openRowEditor,
+            openAgent,
             updateRowEditorData,
             close,
             toggle,
@@ -70,6 +77,7 @@ export const RightSidebarProvider = ({children}: {children: ReactNode}) => {
             isPinned,
             hasDraft,
             openRowEditor,
+            openAgent,
             updateRowEditorData,
             close,
             toggle,

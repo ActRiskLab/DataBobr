@@ -43,9 +43,10 @@
 1. **MCP-сервер (`--mcp`) и `ZCode` / `OpenCode`:**
    - [x] Режим запуска бинарника/сервера `--mcp` (stdio) с пробросом контекста и операций в активную GUI-сессию через Named Pipe Shared Canvas (`get_canvas_state`, `push_to_canvas`, регистрация `zcode`/`opencode`).
    - [x] Обязательное соблюдение выбранного режима доступа (4 режима) для каждого MCP-инструмента и мгновенное уведомление GUI Approval Modal для `approve_for_me` через Named Pipe.
-2. **Локальный AI-провайдер (`GLM 5.3 Flash`):**
+2. **Локальный AI-провайдер (`GLM 5.3 Flash`) и встроенный Data Discovery Agent:**
    - [x] Коннектор к локальному OpenAI-compatible endpoint (`glm-local`) и проверка zero-cloud `validate_air_gap_endpoint` без cloud fallback в offline-режиме.
-   - [x] Контекстная подсказка схемы (`enrich_prompt_with_catalog`) с защитой `ai_allow_table_data_samples: false` по умолчанию (без отправки строк таблиц без явного разрешения пользователя).
+   - [x] Контекстная подсказка схемы (`enrich_prompt_with_catalog` + `catalog_cache` в `get_ai_schema_context`) с защитой `ai_allow_table_data_samples: false` по умолчанию.
+   - [x] Встроенный агентский чат в правой панели GUI (`AgentPanel` + `src-tauri/src/agent/`): Catalog + Code Discovery (`.sql`/`.py` в `linked_folders` и `saved_queries`), обязательный Preflight Sizing Gate (`get_approximate_row_count` + `EXPLAIN`), тихая read-only разведка (`Aggregates Only` по умолчанию + кнопка `Raw Sample`), интерактивные вопросы `ask_user`, чистовой SQL/diff под 4 режимами доступа и автоматический DQ-аудит заполненности и привязки (`JOIN` fan-out).
 3. **Интеграция с OpenMetadata и Atlassian Confluence:**
    - [x] Синхронизация и локальное кэширование описаний таблиц/колонок, владельцев, тегов, lineage, глоссария и страниц Confluence в per-session SQLite (`catalog_cache.sqlite`), UI-вкладка `Catalogs`, обогащение MCP `describe_table` и инструмент `search_catalog`.
    - [x] Работа в offline/degraded-режиме по локальному кэшу при отсутствии доступа к серверам каталогов с сохранением кэшированных записей.

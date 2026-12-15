@@ -583,7 +583,8 @@ pub async fn search_catalog(
         r#"
         SELECT page_id, space_key, title, url, plain_text, labels_json, table_refs_json, updated_at
         FROM confluence_docs_cache
-        WHERE LOWER(title) LIKE ?1
+        WHERE LOWER(page_id) LIKE ?1
+           OR LOWER(title) LIKE ?1
            OR LOWER(plain_text) LIKE ?1
            OR LOWER(labels_json) LIKE ?1
            OR LOWER(table_refs_json) LIKE ?1
@@ -611,6 +612,110 @@ pub async fn search_catalog(
             tags: doc.labels,
             url: Some(doc.url),
         });
+    }
+
+    // Fallback: if a multi-word query got zero exact-phrase hits, match individual tokens
+    // and rank by number of distinct query tokens matched.
+    if hits.is_empty() && !trimmed.is_empty() {
+        let tokens: Vec<String> = trimmed
+            .split(|c: char| c.is_whitespace() || matches!(c, '.' | ',' | ';' | '(' | ')' | '/'))
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| t.chars().count() >= 2)
+            .collect();
+        if tokens.len() > 1 {
+            let mut scored: std::collections::HashMap<String, (usize, CatalogSearchHit)> =
+                std::collections::HashMap::new();
+            for token in tokens.iter().take(6) {
+                let tok_pat = format!("%{token}%");
+                if let Ok(rows) = sqlx::query(
+                    r#"
+                    SELECT fqn, database_name, schema_name, table_name, description,
+                           owners_json, tags_json, columns_json, upstream_json, downstream_json, updated_at
+                    FROM om_table_cache
+                    WHERE LOWER(fqn) LIKE ?1 OR LOWER(table_name) LIKE ?1
+                       OR LOWER(COALESCE(description, '')) LIKE ?1 OR LOWER(columns_json) LIKE ?1
+                    LIMIT ?2
+                    "#,
+                )
+                .bind(&tok_pat)
+                .bind(cap)
+                .fetch_all(pool)
+                .await
+                {
+                    for row in &rows {
+                        let table = decode_table_row(row);
+                        let key = format!("table:{}", table.fqn);
+                        scored
+                            .entry(key)
+                            .and_modify(|(s, _)| *s += 1)
+                            .or_insert_with(|| {
+                                (
+                                    1,
+                                    CatalogSearchHit {
+                                        kind: "table".to_string(),
+                                        title: table.fqn.clone(),
+                                        subtitle: Some(format!(
+                                            "{}.{}",
+                                            if table.schema_name.is_empty() {
+                                                "-"
+                                            } else {
+                                                &table.schema_name
+                                            },
+                                            table.table_name
+                                        )),
+                                        snippet: table.description,
+                                        tags: table.tags,
+                                        url: None,
+                                    },
+                                )
+                            });
+                    }
+                }
+                if let Ok(rows) = sqlx::query(
+                    r#"
+                    SELECT page_id, space_key, title, url, plain_text, labels_json, table_refs_json, updated_at
+                    FROM confluence_docs_cache
+                    WHERE LOWER(page_id) LIKE ?1 OR LOWER(title) LIKE ?1
+                       OR LOWER(plain_text) LIKE ?1 OR LOWER(labels_json) LIKE ?1
+                       OR LOWER(table_refs_json) LIKE ?1
+                    LIMIT ?2
+                    "#,
+                )
+                .bind(&tok_pat)
+                .bind(cap)
+                .fetch_all(pool)
+                .await
+                {
+                    for row in &rows {
+                        let doc = decode_confluence_row(row);
+                        let key = format!("doc:{}", doc.page_id);
+                        scored
+                            .entry(key)
+                            .and_modify(|(s, _)| *s += 1)
+                            .or_insert_with(|| {
+                                (
+                                    1,
+                                    CatalogSearchHit {
+                                        kind: "confluence_doc".to_string(),
+                                        title: doc.title,
+                                        subtitle: if doc.space_key.is_empty() {
+                                            None
+                                        } else {
+                                            Some(doc.space_key)
+                                        },
+                                        snippet: Some(truncate_snippet(&doc.plain_text, 240)),
+                                        tags: doc.labels,
+                                        url: Some(doc.url),
+                                    },
+                                )
+                            });
+                    }
+                }
+            }
+            let mut ranked: Vec<(usize, CatalogSearchHit)> = scored.into_values().collect();
+            ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
+            hits.extend(ranked.into_iter().map(|(_, hit)| hit));
+        }
     }
 
     hits.truncate(limit.clamp(1, 50));

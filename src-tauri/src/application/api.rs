@@ -256,6 +256,12 @@ pub trait ApplicationApi: Send + Sync {
         context: ApplicationRequestContext,
         command: super::catalog::CatalogCommand,
     ) -> Result<Value, ApplicationError>;
+
+    async fn execute_agent_command(
+        &self,
+        context: ApplicationRequestContext,
+        command: super::agent::AgentCommand,
+    ) -> Result<Value, ApplicationError>;
 }
 
 pub struct RuntimeApplicationApi {
@@ -605,6 +611,16 @@ impl ApplicationApi for RuntimeApplicationApi {
         command: super::catalog::CatalogCommand,
     ) -> Result<Value, ApplicationError> {
         super::catalog::execute(&self.runtime, command)
+            .await
+            .map_err(ApplicationError::new)
+    }
+
+    async fn execute_agent_command(
+        &self,
+        context: ApplicationRequestContext,
+        command: super::agent::AgentCommand,
+    ) -> Result<Value, ApplicationError> {
+        super::agent::execute(&self.runtime, &self.state, context.session_id, command)
             .await
             .map_err(ApplicationError::new)
     }

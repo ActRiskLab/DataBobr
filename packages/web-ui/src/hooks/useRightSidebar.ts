@@ -8,3 +8,6 @@ export const useRightSidebar = (): RightSidebarContextValue => {
     }
     return ctx;
 };
+
+export const useOptionalRightSidebar = (): RightSidebarContextValue | undefined =>
+    useContext(RightSidebarContext);

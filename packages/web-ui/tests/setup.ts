@@ -310,6 +310,16 @@ vi.mock('lucide-react', () => ({
     Image: () => null,
     Pipette: () => null,
     Upload: () => null,
+    // Agent & Catalog icons
+    Bot: () => null,
+    Gauge: () => null,
+    BarChart3: () => null,
+    FileDiff: () => null,
+    ShieldAlert: () => null,
+    BookMarked: () => null,
+    Send: () => null,
+    Pin: () => null,
+    PinOff: () => null,
 }));
 
 // Mock lucide-react/dynamicIconImports with a small deterministic set

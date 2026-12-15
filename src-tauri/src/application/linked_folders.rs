@@ -13,6 +13,8 @@ pub const MAX_ENTRIES_PER_DIRECTORY: usize = 1000;
 pub const MAX_RELATIVE_DEPTH: usize = 16;
 pub const MAX_LINKED_FOLDERS: usize = 16;
 pub const SQL_FILE_EXTENSIONS: [&str; 3] = ["sql", "psql", "pgsql"];
+pub const AGENT_SCRIPT_EXTENSIONS: [&str; 8] =
+    ["sql", "psql", "pgsql", "py", "yml", "yaml", "md", "ipynb"];
 
 /// Stable error codes. The frontend maps them to translated messages.
 pub const LINKED_FOLDERS_FILE_UNREADABLE: &str = "linked_folders_file_unreadable";
@@ -106,7 +108,7 @@ pub fn linked_git_root(store: &Path, id: &str) -> Result<PathBuf, String> {
     Ok(root)
 }
 
-fn load_links(store: &Path) -> Result<Vec<LinkedFolder>, String> {
+pub(crate) fn load_links(store: &Path) -> Result<Vec<LinkedFolder>, String> {
     let content = match fs::read_to_string(store) {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -144,6 +146,66 @@ pub fn is_sql_file_name(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+pub fn is_agent_script_file_name(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| {
+            AGENT_SCRIPT_EXTENSIONS
+                .iter()
+                .any(|allowed| extension.eq_ignore_ascii_case(allowed))
+        })
+        .unwrap_or(false)
+}
+
+/// Blocks hidden VCS/vendor directories and secret-bearing files from agent Code Discovery.
+pub fn is_blocked_secret_path(path: &Path) -> bool {
+    const BLOCKED_DIRS: &[&str] = &[
+        ".git",
+        ".hg",
+        ".svn",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "node_modules",
+        "target",
+        ".idea",
+        ".vscode",
+    ];
+    const BLOCKED_EXTS: &[&str] = &["key", "pem", "pfx", "p12", "jks", "kdbx", "crt"];
+
+    for component in path.components() {
+        let Component::Normal(part) = component else {
+            continue;
+        };
+        let lower = part.to_string_lossy().to_ascii_lowercase();
+        if BLOCKED_DIRS.iter().any(|dir| lower == *dir) {
+            return true;
+        }
+        if lower == ".env"
+            || lower.starts_with(".env.")
+            || lower.starts_with("id_rsa")
+            || lower.starts_with("id_ed25519")
+            || lower.contains("secret")
+            || lower.contains("credential")
+            || lower.contains("passwd")
+        {
+            return true;
+        }
+    }
+
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if BLOCKED_EXTS
+            .iter()
+            .any(|blocked| ext.eq_ignore_ascii_case(blocked))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// SHA-256 of the file content, as lowercase hex.
 pub fn content_version(content: &str) -> String {
     let digest = Sha256::digest(content.as_bytes());
@@ -174,14 +236,14 @@ pub fn split_relative_path(relative: &str) -> Result<Vec<&str>, String> {
     Ok(segments)
 }
 
-fn find_folder(store: &Path, id: &str) -> Result<LinkedFolder, String> {
+pub(crate) fn find_folder(store: &Path, id: &str) -> Result<LinkedFolder, String> {
     load_links(store)?
         .into_iter()
         .find(|folder| folder.id == id)
         .ok_or_else(|| LINKED_FOLDER_NOT_FOUND.to_string())
 }
 
-fn canonical_root(folder: &LinkedFolder) -> Result<PathBuf, String> {
+pub(crate) fn canonical_root(folder: &LinkedFolder) -> Result<PathBuf, String> {
     let root = fs::canonicalize(&folder.path).map_err(|_| LINKED_FOLDER_UNAVAILABLE.to_string())?;
     if !root.is_dir() {
         return Err(LINKED_FOLDER_UNAVAILABLE.to_string());
@@ -191,7 +253,7 @@ fn canonical_root(folder: &LinkedFolder) -> Result<PathBuf, String> {
 
 /// Resolves an existing entry below `root`, following symlinks only when the
 /// target stays inside the root.
-fn resolve_existing(root: &Path, relative: &str) -> Result<PathBuf, String> {
+pub(crate) fn resolve_existing(root: &Path, relative: &str) -> Result<PathBuf, String> {
     let mut candidate = root.to_path_buf();
     for segment in split_relative_path(relative)? {
         candidate.push(segment);

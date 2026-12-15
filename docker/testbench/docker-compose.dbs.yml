@@ -10,6 +10,8 @@ services:
       - "127.0.0.1:15432:5432"
     volumes:
       - ./init/pg/01_seed.sql:/docker-entrypoint-initdb.d/01_seed.sql:ro
+      - ./init/pg/02_agent_demo_dwh.sql:/docker-entrypoint-initdb.d/02_agent_demo_dwh.sql:ro
+      - ./init/pg/03_complex_agent_scenarios.sql:/docker-entrypoint-initdb.d/03_complex_agent_scenarios.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d corp_dwh"]
       interval: 5s
@@ -27,6 +29,8 @@ services:
       - "127.0.0.1:15433:5432"
     volumes:
       - ./init/pg/01_seed.sql:/docker-entrypoint-initdb.d/01_seed.sql:ro
+      - ./init/pg/02_agent_demo_dwh.sql:/docker-entrypoint-initdb.d/02_agent_demo_dwh.sql:ro
+      - ./init/pg/03_complex_agent_scenarios.sql:/docker-entrypoint-initdb.d/03_complex_agent_scenarios.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d corp_dwh"]
       interval: 5s
@@ -64,3 +68,24 @@ services:
       interval: 10s
       timeout: 5s
       retries: 15
+
+  greenplum7:
+    image: woblerr/greenplum:7.1.0-ubuntu22.04
+    container_name: tabularis-lab-gp7
+    hostname: gpdb-single
+    shm_size: "1gb"
+    environment:
+      TZ: Etc/UTC
+      GREENPLUM_USER: gpadmin
+      GREENPLUM_PASSWORD: LabPassword123!
+      GREENPLUM_DEPLOYMENT: singlenode
+      GREENPLUM_DATABASE_NAME: corp_dwh
+    ports:
+      - "127.0.0.1:15435:5432"
+    volumes:
+      - ./init/greenplum/01_gp7_dwh_seed.sql:/docker-entrypoint-initdb.d/01_gp7_dwh_seed.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "su - gpadmin -c 'pg_isready -p 5432 -d corp_dwh'"]
+      interval: 10s
+      timeout: 5s
+      retries: 20

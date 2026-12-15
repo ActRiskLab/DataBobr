@@ -15,6 +15,7 @@ pub struct ApplicationState {
     pub import_envelope_cache: Arc<ImportEnvelopeCache>,
     pub pending_explain_file: Arc<crate::explain_import::PendingExplainFile>,
     pub shared_canvas: Arc<tokio::sync::RwLock<crate::shared_canvas::SharedCanvasState>>,
+    pub agent_cancellations: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
     pub web_active_connections: Mutex<HashMap<Uuid, HashSet<String>>>,
     pub web_approval_owners: Mutex<HashMap<String, Uuid>>,
     pub web_preferences:
@@ -26,6 +27,16 @@ impl ApplicationState {
         abort_all(&self.query_cancellation.handles);
         abort_all(&self.export_cancellation.handles);
         abort_all(&self.dump_cancellation.handles);
+        let senders: Vec<_> = {
+            let mut guard = self
+                .agent_cancellations
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            guard.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in senders {
+            let _ = tx.send(true);
+        }
     }
 }
 
@@ -58,6 +69,7 @@ impl Default for ApplicationState {
             shared_canvas: Arc::new(tokio::sync::RwLock::new(
                 crate::shared_canvas::SharedCanvasState::default(),
             )),
+            agent_cancellations: Mutex::new(HashMap::new()),
             web_active_connections: Mutex::new(HashMap::new()),
             web_approval_owners: Mutex::new(HashMap::new()),
             web_preferences: Mutex::new(HashMap::new()),

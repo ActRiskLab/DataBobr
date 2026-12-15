@@ -8,6 +8,7 @@
 #[macro_use]
 mod stderr;
 
+pub mod agent;
 pub mod ai;
 pub mod ai_activity;
 #[cfg(test)]

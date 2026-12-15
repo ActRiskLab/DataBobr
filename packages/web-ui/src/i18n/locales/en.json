@@ -4225,5 +4225,51 @@
       "title": "Terminate server session?",
       "message": "Terminate session #{{id}} (user: {{user}})? Its current query and connection will be forcefully closed."
     }
+  },
+  "agent": {
+    "title": "Data Discovery Agent",
+    "openButton": "Agent",
+    "openTooltip": "Open Data Discovery & DQ Agent",
+    "noConnection": "No active connection",
+    "newSession": "New discovery session",
+    "deleteSession": "Delete session",
+    "sessionSelect": "Discovery session",
+    "dataModeLabel": "LLM data visibility:",
+    "modeAggregates": "Aggregates only",
+    "modeRaw": "Raw sample (PII masked)",
+    "rawModeWarning": "Raw mode active: up to 20 sample rows per probe are sent to the local LLM (PII-tagged columns stay masked).",
+    "stop": "Stop",
+    "send": "Send",
+    "emptyTitle": "Data Discovery & DQ Analytics Agent",
+    "emptyBody": "Describe your task or mart. The agent inspects OpenMetadata, Confluence, and linked .sql/.py scripts, estimates table volume before scanning, asks clarifying questions, builds clean SQL, and audits completeness & JOIN fan-out.",
+    "promptLabel": "Ask Data Discovery Agent",
+    "promptPlaceholder": "Describe the mart, metric, or script to investigate... (Ctrl+Enter to send)",
+    "shortcutHint": "Ctrl+Enter to send",
+    "openProbeInTab": "Open SQL in tab",
+    "hypothesisLabel": "Hypothesis: ",
+    "additionalClarification": "Additional clarification / custom answer",
+    "answerPlaceholder": "Specify business rules, date range, or critical fields...",
+    "submitAnswer": "Answer & Continue",
+    "applyToEditor": "Insert into Editor",
+    "openNewTab": "Open in New Tab",
+    "applyFileDiff": "Apply to Script File",
+    "applyingFile": "Applying...",
+    "fileApplied": "Applied to file",
+    "fileSavedSuccess": "Updated script file {{path}}.",
+    "sizing": {
+      "estRows": "Est. rows: {{rows}}",
+      "estCost": "Cost: {{cost}}"
+    },
+    "dq": {
+      "title": "DQ Audit: {{target}}",
+      "rows": "rows",
+      "duplicateKeys": "Duplicate key groups: {{count}}",
+      "joinFanOut": "JOIN ratio: {{ratio}}x ({{base}} -> {{result}})",
+      "column": "Column",
+      "completeness": "Non-null %",
+      "distinct": "Distinct",
+      "criticality": "Priority",
+      "ideasTitle": "Criticality findings to discuss"
+    }
   }
 }

@@ -9,6 +9,9 @@ import {LoadingState} from '@/components/ui/LoadingState';
 const RowEditorPanel = lazy(() =>
     import('@/components/ui/RowEditorPanel').then((m) => ({default: m.RowEditorPanel})),
 );
+const AgentPanel = lazy(() =>
+    import('@/components/agent/AgentPanel').then((m) => ({default: m.AgentPanel})),
+);
 
 export const RightSidebar = () => {
     const {t} = useTranslation();
@@ -121,7 +124,11 @@ export const RightSidebar = () => {
     return (
         <aside
             ref={panelRef}
-            aria-label={t('rowEditor.title')}
+            aria-label={
+                activePanel === 'agent'
+                    ? t('agent.title', {defaultValue: 'Data Discovery Agent'})
+                    : t('rowEditor.title')
+            }
             tabIndex={compact ? -1 : undefined}
             className={`bg-elevated flex flex-col min-h-0 shrink-0 overflow-hidden ${
                 compact
@@ -177,6 +184,11 @@ export const RightSidebar = () => {
                         isPinned={isPinned}
                         onTogglePin={togglePin}
                     />
+                </Suspense>
+            )}
+            {activePanel === 'agent' && (
+                <Suspense fallback={<LoadingState />}>
+                    <AgentPanel onClose={handleClose} isPinned={isPinned} onTogglePin={togglePin} />
                 </Suspense>
             )}
         </aside>

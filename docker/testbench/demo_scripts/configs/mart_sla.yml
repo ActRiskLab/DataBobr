@@ -1,0 +1,14 @@
+# SLA & DQ thresholds for corporate analytical marts
+fx_exposure:
+  target_mart: analytics.mart_fx_exposure
+  sandbox_schema: sandbox_analyst
+  fx_rate_coverage_min_pct: 99.5
+  max_fanout_ratio: 1.01
+  allowed_tx_statuses:
+    - POSTED
+    - SETTLED
+  weekend_fx_policy: carry_forward_last_business_day
+
+customer_accounts:
+  region_match_min_pct: 95.0
+  normalize_region_code: "UPPER(TRIM(region_code))"

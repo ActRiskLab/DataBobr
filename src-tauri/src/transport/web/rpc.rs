@@ -204,6 +204,7 @@ enum RpcCommand {
     McpHost(McpHostRpcCommand),
     SharedCanvas(SharedCanvasRpcCommand),
     Catalog(CatalogRpcCommand),
+    Agent(AgentRpcCommand),
     WriteUnlock(WriteUnlockRpcCommand),
 }
 
@@ -237,6 +238,19 @@ enum CatalogRpcCommand {
     LookupTable,
     Search,
     ClearCache,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AgentRpcCommand {
+    ListSessions,
+    CreateSession,
+    GetSession,
+    DeleteSession,
+    SendMessage,
+    AnswerQuestion,
+    CancelRun,
+    SetRawDataMode,
+    ApplyScriptDiff,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2189,6 +2203,14 @@ impl RpcDispatcher {
                     .await
                     .map_err(InvocationError::Application)
             }
+            RpcCommand::Agent(command) => {
+                let command = decode_agent_command(command, body)
+                    .map_err(InvocationError::InvalidPayload)?;
+                self.application
+                    .execute_agent_command(context, command)
+                    .await
+                    .map_err(InvocationError::Application)
+            }
             RpcCommand::ReadSqlFile => {
                 let request: ReadSqlFileRequest =
                     decode_payload(body).map_err(InvocationError::InvalidPayload)?;
@@ -2313,6 +2335,7 @@ impl RpcCommand {
                 .or_else(|| McpHostRpcCommand::parse(name).map(Self::McpHost))
                 .or_else(|| SharedCanvasRpcCommand::parse(name).map(Self::SharedCanvas))
                 .or_else(|| CatalogRpcCommand::parse(name).map(Self::Catalog))
+                .or_else(|| AgentRpcCommand::parse(name).map(Self::Agent))
                 .or_else(|| WriteUnlockRpcCommand::parse(name).map(Self::WriteUnlock))
                 .or_else(|| ThemeRpcCommand::parse(name).map(Self::Theme))
                 .or_else(|| HostSettingsRpcCommand::parse(name).map(Self::HostSettings))
@@ -2489,6 +2512,22 @@ impl RpcCommand {
                 application_error_code: "CATALOG_COMMAND_FAILED",
                 application_error_status: StatusCode::CONFLICT,
             },
+            Self::Agent(command) => CommandMetadata {
+                authorization: match command {
+                    AgentRpcCommand::ApplyScriptDiff => AuthorizationLevel::LocalAdmin,
+                    AgentRpcCommand::SendMessage | AgentRpcCommand::AnswerQuestion => {
+                        AuthorizationLevel::Sensitive
+                    }
+                    AgentRpcCommand::ListSessions
+                    | AgentRpcCommand::CreateSession
+                    | AgentRpcCommand::GetSession
+                    | AgentRpcCommand::DeleteSession
+                    | AgentRpcCommand::CancelRun
+                    | AgentRpcCommand::SetRawDataMode => AuthorizationLevel::Database,
+                },
+                application_error_code: "AGENT_COMMAND_FAILED",
+                application_error_status: StatusCode::CONFLICT,
+            },
             Self::ReadSqlFile | Self::WriteSqlFile => CommandMetadata {
                 authorization: AuthorizationLevel::LocalAdmin,
                 application_error_code: "SQL_FILE_COMMAND_FAILED",
@@ -2545,6 +2584,23 @@ impl CatalogRpcCommand {
             "lookup_catalog_table" => Self::LookupTable,
             "search_catalog" => Self::Search,
             "clear_catalog_cache" => Self::ClearCache,
+            _ => return None,
+        })
+    }
+}
+
+impl AgentRpcCommand {
+    fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "agent_list_sessions" => Self::ListSessions,
+            "agent_create_session" => Self::CreateSession,
+            "agent_get_session" => Self::GetSession,
+            "agent_delete_session" => Self::DeleteSession,
+            "agent_send_message" => Self::SendMessage,
+            "agent_answer_question" => Self::AnswerQuestion,
+            "agent_cancel_run" => Self::CancelRun,
+            "agent_set_raw_data_mode" => Self::SetRawDataMode,
+            "agent_apply_script_diff" => Self::ApplyScriptDiff,
             _ => return None,
         })
     }
@@ -3615,6 +3671,154 @@ fn decode_catalog_command(
         CatalogRpcCommand::ClearCache => {
             decode_empty_payload(body)?;
             CatalogCommand::ClearCache
+        }
+    })
+}
+
+fn decode_agent_command(
+    command: AgentRpcCommand,
+    body: &[u8],
+) -> Result<crate::application::agent::AgentCommand, String> {
+    use crate::application::agent::AgentCommand;
+    use std::collections::HashMap;
+
+    #[derive(Deserialize, Default)]
+    #[serde(rename_all = "camelCase")]
+    struct ListPayload {
+        connection_id: Option<String>,
+    }
+
+    #[derive(Deserialize, Default)]
+    #[serde(rename_all = "camelCase")]
+    struct CreatePayload {
+        title: Option<String>,
+        connection_id: Option<String>,
+        connection_name: Option<String>,
+        database: Option<String>,
+        schema: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SessionIdPayload {
+        session_id: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SendMessagePayload {
+        session_id: String,
+        content: String,
+        connection_id: Option<String>,
+        connection_name: Option<String>,
+        database: Option<String>,
+        schema: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct AnswerPayload {
+        session_id: String,
+        question_id: String,
+        #[serde(default)]
+        answers: HashMap<String, String>,
+        free_text: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RawModePayload {
+        session_id: String,
+        enabled: bool,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ApplyDiffPayload {
+        folder_id: String,
+        relative_path: String,
+        expected_version: String,
+        updated_content: String,
+    }
+
+    Ok(match command {
+        AgentRpcCommand::ListSessions => {
+            let p: ListPayload = if body.is_empty() {
+                ListPayload::default()
+            } else {
+                decode_payload(body)?
+            };
+            AgentCommand::ListSessions {
+                connection_id: p.connection_id,
+            }
+        }
+        AgentRpcCommand::CreateSession => {
+            let p: CreatePayload = if body.is_empty() {
+                CreatePayload::default()
+            } else {
+                decode_payload(body)?
+            };
+            AgentCommand::CreateSession {
+                title: p.title,
+                connection_id: p.connection_id,
+                connection_name: p.connection_name,
+                database: p.database,
+                schema: p.schema,
+            }
+        }
+        AgentRpcCommand::GetSession => {
+            let p: SessionIdPayload = decode_payload(body)?;
+            AgentCommand::GetSession {
+                session_id: p.session_id,
+            }
+        }
+        AgentRpcCommand::DeleteSession => {
+            let p: SessionIdPayload = decode_payload(body)?;
+            AgentCommand::DeleteSession {
+                session_id: p.session_id,
+            }
+        }
+        AgentRpcCommand::SendMessage => {
+            let p: SendMessagePayload = decode_payload(body)?;
+            AgentCommand::SendMessage {
+                session_id: p.session_id,
+                content: p.content,
+                connection_id: p.connection_id,
+                connection_name: p.connection_name,
+                database: p.database,
+                schema: p.schema,
+            }
+        }
+        AgentRpcCommand::AnswerQuestion => {
+            let p: AnswerPayload = decode_payload(body)?;
+            AgentCommand::AnswerQuestion {
+                session_id: p.session_id,
+                question_id: p.question_id,
+                answers: p.answers,
+                free_text: p.free_text,
+            }
+        }
+        AgentRpcCommand::CancelRun => {
+            let p: SessionIdPayload = decode_payload(body)?;
+            AgentCommand::CancelRun {
+                session_id: p.session_id,
+            }
+        }
+        AgentRpcCommand::SetRawDataMode => {
+            let p: RawModePayload = decode_payload(body)?;
+            AgentCommand::SetRawDataMode {
+                session_id: p.session_id,
+                enabled: p.enabled,
+            }
+        }
+        AgentRpcCommand::ApplyScriptDiff => {
+            let p: ApplyDiffPayload = decode_payload(body)?;
+            AgentCommand::ApplyScriptDiff {
+                folder_id: p.folder_id,
+                relative_path: p.relative_path,
+                expected_version: p.expected_version,
+                updated_content: p.updated_content,
+            }
         }
     })
 }

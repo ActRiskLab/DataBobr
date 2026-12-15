@@ -1,6 +1,11 @@
 import type {ConnectionTestProgressPayload} from '@/utils/connectionTest';
 import type {BatchStatementResult} from '@/types/editor';
-import type {AuthorizationLevel, SharedCanvasState, TableTransferStatus} from './contract';
+import type {
+    AgentStreamEvent,
+    AuthorizationLevel,
+    SharedCanvasState,
+    TableTransferStatus,
+} from './contract';
 import type {SshAskpassRequest} from '@/types/askpass';
 import type {RequestId} from './errors';
 import type {AiActivityEvent, PendingApproval} from '@/types/ai';
@@ -86,6 +91,7 @@ export interface EventMap {
         'database'
     >;
     'databobr://shared-canvas-updated': EventDefinition<SharedCanvasState, 'database'>;
+    'databobr://agent-event': EventDefinition<AgentStreamEvent, 'database'>;
     'tabularis://plugin-activated': EventDefinition<{pluginId: string}, 'database'>;
     'tabularis://ai-providers-changed': EventDefinition<null, 'session'>;
     'tabularis://plugin-installed': EventDefinition<{slug: string}, 'session'>;

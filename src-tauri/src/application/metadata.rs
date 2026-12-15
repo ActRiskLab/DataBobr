@@ -302,7 +302,7 @@ pub async fn execute(
     }
 }
 
-async fn driver_and_params(
+pub(crate) async fn driver_and_params(
     runtime: &RuntimeContext,
     session_id: Option<Uuid>,
     connection_id: &str,
@@ -387,6 +387,37 @@ pub async fn get_ai_schema_context(
             prompt.push_str("\n\n");
         }
         prompt.push_str(&notes);
+    }
+    let mut catalog_notes = Vec::new();
+    for table in &tables {
+        if let Ok(enrichment) =
+            crate::catalog_cache::lookup_table(database.as_deref(), schema.as_deref(), table).await
+        {
+            if let Some(meta) = enrichment.table {
+                let mut parts = Vec::new();
+                if let Some(desc) = meta.description.as_deref().filter(|s| !s.is_empty()) {
+                    parts.push(desc.to_string());
+                }
+                if !meta.tags.is_empty() {
+                    parts.push(format!("tags: {}", meta.tags.join(", ")));
+                }
+                if !meta.owners.is_empty() {
+                    parts.push(format!("owners: {}", meta.owners.join(", ")));
+                }
+                if !meta.upstream_fqns.is_empty() {
+                    parts.push(format!("upstream: {}", meta.upstream_fqns.join(", ")));
+                }
+                if !parts.is_empty() {
+                    catalog_notes.push(format!("{}: {}", meta.fqn, parts.join(" | ")));
+                }
+            }
+            for doc in enrichment.confluence_docs.iter().take(2) {
+                catalog_notes.push(format!("Confluence [{}]: {}", doc.space_key, doc.title));
+            }
+        }
+    }
+    if !catalog_notes.is_empty() {
+        prompt = crate::ai_schema_context::enrich_prompt_with_catalog(&prompt, &catalog_notes);
     }
     Ok(prompt)
 }

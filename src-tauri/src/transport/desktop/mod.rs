@@ -1,6 +1,7 @@
 //! The Tauri desktop app: every Tauri command and the code that needs a
 //! Tauri handle. Nothing outside this module depends on Tauri.
 
+pub mod agent;
 pub mod ai;
 pub mod ai_approval_watcher;
 pub mod ai_commands;
@@ -572,6 +573,15 @@ pub fn run(args: crate::cli::Args, log_buffer: crate::logger::SharedLogBuffer) {
             catalog::lookup_catalog_table,
             catalog::search_catalog,
             catalog::clear_catalog_cache,
+            agent::agent_list_sessions,
+            agent::agent_create_session,
+            agent::agent_get_session,
+            agent::agent_delete_session,
+            agent::agent_send_message,
+            agent::agent_answer_question,
+            agent::agent_cancel_run,
+            agent::agent_set_raw_data_mode,
+            agent::agent_apply_script_diff,
             schema_notes::export_schema_notes,
             // Config
             config::get_schema_preference,

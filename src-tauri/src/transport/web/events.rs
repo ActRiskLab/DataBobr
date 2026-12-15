@@ -240,6 +240,7 @@ impl WebEventBus {
             | "export_progress"
             | "connection-metadata-invalidated"
             | "databobr://shared-canvas-updated"
+            | "databobr://agent-event"
             | "tabularis://plugin-activated" => Some(AuthorizationLevel::Database),
             "theme-catalog-changed"
             | "ui-state://changed"

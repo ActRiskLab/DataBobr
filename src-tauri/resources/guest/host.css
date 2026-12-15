@@ -2656,6 +2656,9 @@
       background-color: color-mix(in srgb,var(--surface-secondary) 40%,var(--bg-base));
     }
   }
+  .bg-accent {
+    background-color: var(--color-accent);
+  }
   .bg-accent-error {
     background-color: var(--color-accent-error);
   }
@@ -6013,6 +6016,13 @@
     &:hover {
       @media (hover: hover) {
         opacity: 80%;
+      }
+    }
+  }
+  .hover\:opacity-90 {
+    &:hover {
+      @media (hover: hover) {
+        opacity: 90%;
       }
     }
   }

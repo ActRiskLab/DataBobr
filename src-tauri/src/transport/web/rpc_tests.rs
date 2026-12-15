@@ -586,6 +586,15 @@ impl ApplicationApi for FixtureApplication {
         self.record(context).await;
         Ok(Value::String(format!("{command:?}")))
     }
+
+    async fn execute_agent_command(
+        &self,
+        context: ApplicationRequestContext,
+        command: crate::application::agent::AgentCommand,
+    ) -> Result<Value, ApplicationError> {
+        self.record(context).await;
+        Ok(Value::String(format!("{command:?}")))
+    }
 }
 
 pub(super) fn json_headers() -> HeaderMap {

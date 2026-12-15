@@ -3,6 +3,8 @@ import {Select} from '@/components/ui/Select';
 import {useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useId} from 'react';
 import {useAutoRefresh} from '@/hooks/useAutoRefresh';
 import {useSharedCanvas} from '@/hooks/useSharedCanvas';
+import {useOptionalRightSidebar} from '@/hooks/useRightSidebar';
+import {subscribeAgentOpenSql} from '@/utils/agentEditorBridge';
 import {hasPendingTableEdits, reloadDiscardsEdits, tableRefreshIdentity} from '@/utils/autoRefresh';
 import {useLocation, useNavigate} from 'react-router-dom';
 import {useTranslation} from 'react-i18next';
@@ -130,6 +132,7 @@ import {
     CheckCircle2,
     WrapText,
     Eye,
+    Bot,
 } from 'lucide-react';
 import {invoke} from '@tauri-apps/api/core';
 import {TableToolbar, type ToolbarStructuredFilters} from '@/components/ui/TableToolbar';
@@ -693,6 +696,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
         resolve: resolveDangerousQuery,
     } = useQueryGuards(activeConnectionId);
     const guardProductionWrite = useProductionGuard();
+    const rightSidebar = useOptionalRightSidebar();
     const {incomingCanvas, dismissIncoming} = useSharedCanvas({
         connectionId: activeConnectionId ?? null,
         connectionName: activeConnectionName ?? null,
@@ -701,6 +705,22 @@ export const Editor = ({commandScopeId}: EditorProps) => {
         sql: activeTab && activeTab.type !== 'table' ? (activeTab.query ?? '') : null,
         enabled: !!activeTab && activeTab.type === 'console',
     });
+
+    useEffect(() => {
+        return subscribeAgentOpenSql((req) => {
+            if (req.mode === 'apply' && activeTab && activeTab.type === 'console') {
+                updateTab(activeTab.id, {query: req.sql});
+            } else {
+                addTab({
+                    type: 'console',
+                    title: req.title || 'Agent SQL',
+                    query: req.sql,
+                    connectionId: req.connectionId ?? activeConnectionId ?? undefined,
+                    database: req.database ?? activeDatabaseName ?? undefined,
+                });
+            }
+        });
+    }, [activeTab, activeConnectionId, activeDatabaseName, addTab, updateTab]);
     const tabSwitcher = useTabSwitcher({
         tabs,
         activeTabId,
@@ -7239,6 +7259,34 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                                         disableAll={!activeConnectionId}
                                         disableExplain={!tab.query?.trim()}
                                     />
+                                )}
+                                {rightSidebar && (
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            if (
+                                                rightSidebar.isOpen &&
+                                                rightSidebar.activePanel === 'agent'
+                                            ) {
+                                                rightSidebar.close();
+                                            } else {
+                                                rightSidebar.openAgent();
+                                            }
+                                        }}
+                                        className={clsx(
+                                            'flex items-center gap-1 px-2 py-1 rounded text-xs font-medium transition-colors border',
+                                            rightSidebar.isOpen &&
+                                                rightSidebar.activePanel === 'agent'
+                                                ? 'bg-surface-secondary border-focus text-primary'
+                                                : 'bg-elevated border-default text-secondary hover:text-primary hover:bg-surface-secondary',
+                                        )}
+                                        title={t('agent.openTooltip', {
+                                            defaultValue: 'Open Data Discovery Agent',
+                                        })}
+                                    >
+                                        <Bot size={12} />
+                                        {t('agent.openButton', {defaultValue: 'Agent'})}
+                                    </button>
                                 )}
                             </div>
                         )}

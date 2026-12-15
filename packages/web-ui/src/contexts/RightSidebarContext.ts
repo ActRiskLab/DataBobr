@@ -1,6 +1,6 @@
 import {createContext, type MutableRefObject} from 'react';
 
-export type RightSidebarPanel = 'row-editor' | null;
+export type RightSidebarPanel = 'row-editor' | 'agent' | null;
 
 export interface RowEditorPanelData {
     /** Identifies the grid that owns the editor in a multi-result or split view. */
@@ -45,6 +45,7 @@ export interface RightSidebarContextValue {
     hasDraft: boolean;
     // Stable action refs — identity never changes
     openRowEditor: (data: RowEditorPanelData) => void;
+    openAgent: () => void;
     updateRowEditorData: (data: Partial<RowEditorPanelData>) => void;
     close: () => void;
     toggle: () => void;
