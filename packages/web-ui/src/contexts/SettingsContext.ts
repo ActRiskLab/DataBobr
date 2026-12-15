@@ -171,6 +171,8 @@ export interface Settings {
     mcpOutputFormat?: 'json' | 'toon';
     mcpReadonlyDefault?: boolean;
     mcpReadonlyConnections?: string[];
+    mcpAccessModeDefault?: import('../types/ai').AccessMode | null;
+    allowMcpFullAccess?: boolean;
     mcpApprovalMode?: 'off' | 'writes_only' | 'all';
     mcpApprovalTimeoutSeconds?: number;
     mcpPreflightExplain?: boolean;
@@ -313,6 +315,8 @@ export const DEFAULT_SETTINGS: Settings = {
     mcpOutputFormat: 'json',
     mcpReadonlyDefault: false,
     mcpReadonlyConnections: [],
+    mcpAccessModeDefault: null,
+    allowMcpFullAccess: false,
     mcpApprovalMode: 'writes_only',
     mcpApprovalTimeoutSeconds: 120,
     mcpPreflightExplain: true,

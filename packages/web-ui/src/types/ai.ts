@@ -148,6 +148,8 @@ export interface ApprovalDecisionPayload {
 
 export type McpApprovalMode = 'off' | 'writes_only' | 'all';
 
+export type AccessMode = 'read_only' | 'sandbox_write' | 'approve_for_me' | 'full_access';
+
 // Notebook export shape returned by `export_ai_session_as_notebook`. The
 // frontend treats it as a NotebookFile (see src/types/notebook.ts).
 export interface AiNotebookExportCell {

@@ -1,12 +1,13 @@
 $ErrorActionPreference = "Continue"
-$lab = "C:\Users\nodos\.gemini\antigravity\scratch\tabularis-lab"
-$exe = "$lab\prebuilt\tabularis-portable\tabularis.exe"
-$dataDir = "$lab\tmp_config_gui"
-$wvDir = "$lab\tmp_webview2"
+$repoRoot = if ($env:DATABOBR_ROOT) { $env:DATABOBR_ROOT } else { (Resolve-Path "$PSScriptRoot\..\..").Path }
+$exe = if ($env:DATABOBR_EXE) { $env:DATABOBR_EXE } else { "$repoRoot\src-tauri\target\release\databobr.exe" }
+$outDir = if ($env:DATABOBR_TEST_OUT) { $env:DATABOBR_TEST_OUT } else { "$repoRoot\tests\integration\.out" }
+$dataDir = "$outDir\tmp_config_gui"
+$wvDir = "$outDir\tmp_webview2"
 
 if (Test-Path $dataDir) { Remove-Item -Recurse -Force $dataDir }
 if (Test-Path $wvDir) { Remove-Item -Recurse -Force $wvDir }
-New-Item -ItemType Directory -Force -Path $dataDir, $wvDir | Out-Null
+New-Item -ItemType Directory -Force -Path $outDir, $dataDir, $wvDir | Out-Null
 
 # Minimal config (note: leaving autoCheckUpdatesOnStartup true here to observe actual default egress!)
 @'
@@ -16,13 +17,14 @@ New-Item -ItemType Directory -Force -Path $dataDir, $wvDir | Out-Null
 }
 '@ | Set-Content -Path "$dataDir\config.json" -Encoding UTF8
 
+$env:DATABOBR_DATA_DIR = $dataDir
 $env:TABULARIS_DATA_DIR = $dataDir
 $env:TABULARIS_DISABLE_PLUGIN_AUTO_INSTALL = "1"
 $env:TABULARIS_SECRET_STORE = "file"
 $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--disable-gpu --disable-gpu-compositing"
 $env:WEBVIEW2_USER_DATA_FOLDER = $wvDir
 
-Write-Output "Starting tabularis.exe with --disable-gpu --disable-gpu-compositing..."
+Write-Output "Starting $exe with --disable-gpu --disable-gpu-compositing..."
 $proc = Start-Process -FilePath $exe -PassThru
 
 $allOutbound = @()
@@ -78,4 +80,4 @@ $report = @{
     listening_ports = $allListen
     tcp_connections = $allOutbound
 }
-$report | ConvertTo-Json -Depth 4 | Set-Content -Path "$lab\tests\rdp_audit_results.json" -Encoding UTF8
+$report | ConvertTo-Json -Depth 4 | Set-Content -Path "$outDir\rdp_audit_results.json" -Encoding UTF8

@@ -10,8 +10,9 @@
 use super::{
     build_table_ddl, build_table_ddl_with_distribution, column_default_value, extract_view_name,
     fetch_all_columns_sql, fetch_materialized_view_columns_sql, fetch_table_columns_sql,
-    fetch_view_columns_sql, foreign_keys_sql, is_generated_expr, parse_distribution_policy,
-    routine_query_for_version, DistributionPolicy,
+    fetch_view_columns_sql, foreign_keys_sql, gp_segment_configuration_sql, is_generated_expr,
+    parse_distribution_policy, routine_query_for_version, summarize_gp_segment_rows,
+    DistributionPolicy,
 };
 use serde_json::{json, Map, Value};
 
@@ -493,4 +494,25 @@ fn extract_view_name_accepts_both_view_and_view_name() {
         "v3"
     );
     assert_eq!(extract_view_name(&json!({})), "");
+}
+
+#[test]
+fn gp_segment_configuration_sql_and_summary_count_roles_and_status() {
+    let sql = gp_segment_configuration_sql();
+    assert!(sql.contains("pg_catalog.gp_segment_configuration"));
+
+    let summary = summarize_gp_segment_rows(&[
+        (-1, "p", "u", "n", "mdw"),
+        (-1, "m", "u", "s", "smdw"),
+        (0, "p", "u", "s", "sdw1"),
+        (0, "m", "d", "n", "sdw2"),
+        (1, "p", "u", "s", "sdw2"),
+    ]);
+    assert_eq!(summary.total_segments, 5);
+    assert_eq!(summary.up_segments, 4);
+    assert_eq!(summary.down_segments, 1);
+    assert_eq!(summary.primary_segments, 2);
+    assert_eq!(summary.mirror_segments, 1);
+    assert_eq!(summary.coordinator_segments, 2);
+    assert_eq!(summary.hosts, vec!["mdw", "sdw1", "sdw2", "smdw"]);
 }

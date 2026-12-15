@@ -1,5 +1,3 @@
-mod motherduck;
-
 use base64::Engine;
 use duckdb::{
     types::{TimeUnit, Value},
@@ -8,6 +6,9 @@ use duckdb::{
 use serde_json::{json, Value as JsonValue};
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
+
+const MOTHERDUCK_DISABLED_ERROR: &str =
+    "MotherDuck cloud connections are disabled in DataBobr Air-Gap mode.";
 
 // DuckDB 2.0 writes new files at the latest storage version, which DuckDB 1.x
 // cannot open. Pin the DuckDB 1.x default so files created here stay readable
@@ -24,55 +25,38 @@ fn open_connection(db_path: &str) -> Result<Connection, String> {
     Connection::open_with_flags(db_path, config).map_err(|e| e.to_string())
 }
 
-#[derive(Hash, Eq, PartialEq)]
+#[derive(Hash, Eq, PartialEq, Clone)]
 enum ConnectionKey {
     Local(String),
-    MotherDuck {
-        id: String,
-        catalog: String,
-        token_hash: [u8; 32],
-    },
+}
+
+fn is_motherduck_target(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    lower.starts_with("md:") || lower.starts_with("motherduck:")
+}
+
+fn resolve_connection_key(params: &JsonValue) -> Result<ConnectionKey, String> {
+    let path = params["database"].as_str().unwrap_or(":memory:");
+    let host = params["host"].as_str().unwrap_or("");
+    if is_motherduck_target(host) || is_motherduck_target(path) {
+        return Err(MOTHERDUCK_DISABLED_ERROR.into());
+    }
+    Ok(ConnectionKey::Local(path.to_owned()))
 }
 
 fn get_or_create_connection<'a>(
     connections: &'a mut HashMap<ConnectionKey, Connection>,
     params: &JsonValue,
-    test_connection: bool,
+    _test_connection: bool,
 ) -> Result<&'a mut Connection, String> {
-    use sha2::{Digest, Sha256};
     use std::collections::hash_map::Entry;
 
-    let path = params["database"].as_str().unwrap_or(":memory:");
-    let cloud = params["host"]
-        .as_str()
-        .and_then(|host| host.strip_prefix("md:"));
-    let token = params["password"].as_str().unwrap_or("");
-    let key = if let Some(catalog) = cloud {
-        ConnectionKey::MotherDuck {
-            id: params["connection_id"].as_str().unwrap_or("").to_owned(),
-            catalog: catalog.to_owned(),
-            token_hash: Sha256::digest(token.as_bytes()).into(),
-        }
-    } else {
-        if path.to_ascii_lowercase().starts_with("md:")
-            || path.to_ascii_lowercase().starts_with("motherduck:")
-        {
-            return Err("Choose Add Connection → DuckDB → Connect to MotherDuck.".into());
-        }
-        ConnectionKey::Local(path.to_owned())
-    };
-    // A remote connection test must authenticate again even if the host has
-    // already used this token. A cached session could outlive a revoked token.
-    if cloud.is_some() && test_connection {
-        connections.remove(&key);
-    }
+    let key = resolve_connection_key(params)?;
     match connections.entry(key) {
         Entry::Occupied(entry) => Ok(entry.into_mut()),
         Entry::Vacant(entry) => {
-            let conn = match cloud {
-                Some(catalog) => motherduck::open(catalog, token)?,
-                None => open_connection(path)?,
-            };
+            let ConnectionKey::Local(path) = entry.key();
+            let conn = open_connection(path)?;
             Ok(entry.insert(conn))
         }
     }
@@ -116,10 +100,7 @@ fn main() {
         let params = &req["params"];
 
         if method == "extension" {
-            match motherduck::import(params) {
-                Ok(result) => send_success(&mut stdout, id, result),
-                Err(message) => send_error(&mut stdout, id, -32000, &message),
-            }
+            send_error(&mut stdout, id, -32000, MOTHERDUCK_DISABLED_ERROR);
             continue;
         }
 
@@ -283,6 +264,36 @@ fn main() {
                 match execute_query(conn, query, limit, page) {
                     Ok(v) => send_success(&mut stdout, id, v),
                     Err(e) => send_error(&mut stdout, id, -32012, &e),
+                }
+            }
+            "execute_read_only_query" => {
+                let query = params.get("query").and_then(|q| q.as_str()).unwrap_or("");
+                let limit = params
+                    .get("limit")
+                    .and_then(|l| l.as_u64())
+                    .map(|l| l as u32);
+                let page = params
+                    .get("page")
+                    .and_then(|p| p.as_u64())
+                    .map(|p| p as u32)
+                    .unwrap_or(1);
+                match execute_read_only_query(conn, query, limit, page) {
+                    Ok((v, clean)) => {
+                        if !clean {
+                            if let Ok(key) = resolve_connection_key(&params["params"]) {
+                                connections.remove(&key);
+                            }
+                        }
+                        send_success(&mut stdout, id, v);
+                    }
+                    Err((e, clean)) => {
+                        if !clean {
+                            if let Ok(key) = resolve_connection_key(&params["params"]) {
+                                connections.remove(&key);
+                            }
+                        }
+                        send_error(&mut stdout, id, -32012, &e);
+                    }
                 }
             }
             "insert_record" => {
@@ -1072,6 +1083,215 @@ fn drop_view(conn: &Connection, view_name: &str) -> Result<(), String> {
 // Query execution
 // ---------------------------------------------------------------------------
 
+fn strip_duckdb_comments_and_literals(query: &str) -> String {
+    #[derive(Clone, Copy)]
+    enum State {
+        Normal,
+        SingleQuote,
+        DoubleQuote,
+        LineComment,
+        BlockComment,
+    }
+    let chars: Vec<char> = query.chars().collect();
+    let mut out = String::with_capacity(query.len());
+    let mut state = State::Normal;
+    let mut block_depth = 0_u32;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        let next = chars.get(i + 1).copied();
+        match state {
+            State::Normal => match (ch, next) {
+                ('\'', _) => {
+                    state = State::SingleQuote;
+                    out.push(' ');
+                }
+                ('"', _) => {
+                    state = State::DoubleQuote;
+                    out.push(' ');
+                }
+                ('-', Some('-')) => {
+                    state = State::LineComment;
+                    out.push_str("  ");
+                    i += 1;
+                }
+                ('/', Some('*')) => {
+                    state = State::BlockComment;
+                    block_depth = 1;
+                    out.push_str("  ");
+                    i += 1;
+                }
+                _ => out.push(ch),
+            },
+            State::SingleQuote if ch == '\'' => {
+                out.push(' ');
+                if next == Some('\'') {
+                    out.push(' ');
+                    i += 1;
+                } else {
+                    state = State::Normal;
+                }
+            }
+            State::DoubleQuote if ch == '"' => {
+                out.push(' ');
+                if next == Some('"') {
+                    out.push(' ');
+                    i += 1;
+                } else {
+                    state = State::Normal;
+                }
+            }
+            State::LineComment if matches!(ch, '\n' | '\r') => {
+                out.push(ch);
+                state = State::Normal;
+            }
+            State::BlockComment if ch == '/' && next == Some('*') => {
+                out.push_str("  ");
+                block_depth += 1;
+                i += 1;
+            }
+            State::BlockComment if ch == '*' && next == Some('/') => {
+                out.push_str("  ");
+                block_depth -= 1;
+                if block_depth == 0 {
+                    state = State::Normal;
+                }
+                i += 1;
+            }
+            _ => out.push(' '),
+        }
+        i += 1;
+    }
+    out
+}
+
+fn validate_duckdb_read_only(query: &str) -> Result<(), String> {
+    let masked = strip_duckdb_comments_and_literals(query);
+    let mut statements = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0_u32;
+    for ch in masked.chars() {
+        match ch {
+            '(' => depth = depth.saturating_add(1),
+            ')' => depth = depth.saturating_sub(1),
+            ';' if depth == 0 => {
+                if !current.trim().is_empty() {
+                    statements.push(std::mem::take(&mut current));
+                } else {
+                    current.clear();
+                }
+                continue;
+            }
+            _ => {}
+        }
+        current.push(ch);
+    }
+    if !current.trim().is_empty() {
+        statements.push(current);
+    }
+    if statements.is_empty() {
+        return Err("DuckDB read-only query is empty".to_string());
+    }
+
+    const FORBIDDEN_KEYWORDS: &[&str] = &[
+        "BEGIN",
+        "START",
+        "COMMIT",
+        "ROLLBACK",
+        "SAVEPOINT",
+        "ATTACH",
+        "DETACH",
+        "INSTALL",
+        "LOAD",
+        "COPY",
+        "CREATE",
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "MERGE",
+        "DROP",
+        "ALTER",
+        "TRUNCATE",
+        "PRAGMA",
+        "SET",
+        "RESET",
+        "CALL",
+        "IMPORT",
+        "EXPORT",
+        "VACUUM",
+        "CHECKPOINT",
+        "USE",
+        "ANALYZE",
+    ];
+
+    for stmt in statements {
+        let mut words = Vec::new();
+        let mut word = String::new();
+        let mut paren_depth = 0_u32;
+        for ch in stmt.chars().chain(std::iter::once(' ')) {
+            match ch {
+                '(' => {
+                    if paren_depth == 0 && !word.is_empty() {
+                        words.push(std::mem::take(&mut word));
+                    }
+                    paren_depth = paren_depth.saturating_add(1);
+                }
+                ')' => {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    word.clear();
+                }
+                _ if paren_depth == 0 && (ch.is_alphanumeric() || ch == '_') => {
+                    word.push(ch.to_ascii_uppercase());
+                }
+                _ if paren_depth == 0 && !word.is_empty() => {
+                    words.push(std::mem::take(&mut word));
+                }
+                _ => {}
+            }
+        }
+
+        let Some(first) = words.first().map(String::as_str) else {
+            return Err("DuckDB read-only query contains an empty statement".to_string());
+        };
+        let allowed = matches!(
+            first,
+            "SELECT" | "WITH" | "VALUES" | "SHOW" | "DESCRIBE" | "EXPLAIN" | "SUMMARIZE" | "FROM"
+        );
+        if !allowed {
+            return Err(format!(
+                "Statement '{first}' is not permitted in DuckDB read-only mode"
+            ));
+        }
+        if let Some(forbidden) = words
+            .iter()
+            .find(|w| FORBIDDEN_KEYWORDS.contains(&w.as_str()))
+        {
+            return Err(format!(
+                "Keyword '{forbidden}' is not permitted in DuckDB read-only mode"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn execute_read_only_query(
+    conn: &Connection,
+    query: &str,
+    limit: Option<u32>,
+    page: u32,
+) -> Result<(JsonValue, bool), (String, bool)> {
+    validate_duckdb_read_only(query).map_err(|e| (e, true))?;
+    conn.execute_batch("BEGIN TRANSACTION")
+        .map_err(|e| (format!("Failed to begin read-only transaction: {e}"), false))?;
+    let outcome = execute_query(conn, query, limit, page);
+    let rollback_ok = conn.execute_batch("ROLLBACK").is_ok();
+    match outcome {
+        Ok(val) => Ok((val, rollback_ok)),
+        Err(err) => Err((err, rollback_ok)),
+    }
+}
+
 fn execute_query(
     conn: &Connection,
     query: &str,
@@ -1772,5 +1992,62 @@ mod tests {
         let views = get_views(&conn, "main").expect("get views");
 
         assert_eq!(views, json!([{"name": "recent", "definition": null}]));
+    }
+
+    #[test]
+    fn motherduck_targets_are_rejected_in_air_gap_mode() {
+        for params in [
+            json!({"database": "md:analytics"}),
+            json!({"database": "motherduck:corp"}),
+            json!({"database": ":memory:", "host": "md:corp"}),
+            json!({"database": ":memory:", "host": "MotherDuck:corp"}),
+        ] {
+            let err = match resolve_connection_key(&params) {
+                Ok(_) => panic!("expected MotherDuck rejection for {params}"),
+                Err(err) => err,
+            };
+            assert!(err.contains("Air-Gap"), "{err}");
+        }
+        assert!(resolve_connection_key(&json!({"database": ":memory:"})).is_ok());
+    }
+
+    #[test]
+    fn validate_duckdb_read_only_allows_reads_and_blocks_writes() {
+        for q in [
+            "SELECT 1",
+            "WITH cte AS (SELECT 42 AS v) SELECT * FROM cte",
+            "FROM read_csv_auto('file.csv') LIMIT 10",
+            "DESCRIBE SELECT 1",
+            "SUMMARIZE SELECT 1",
+        ] {
+            validate_duckdb_read_only(q).expect(q);
+        }
+
+        for q in [
+            "",
+            "CREATE TABLE t (id INT)",
+            "INSERT INTO t VALUES (1)",
+            "COPY t TO '/tmp/out.parquet'",
+            "ATTACH '/tmp/other.db' AS other",
+            "INSTALL httpfs; LOAD httpfs",
+            "PRAGMA enable_progress_bar",
+            "BEGIN TRANSACTION; SELECT 1",
+            "EXPLAIN ANALYZE INSERT INTO t VALUES (1)",
+        ] {
+            assert!(validate_duckdb_read_only(q).is_err(), "expected err: {q}");
+        }
+    }
+
+    #[test]
+    fn execute_read_only_query_runs_select_and_rolls_back() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        conn.execute_batch("CREATE TABLE items (id INT)")
+            .expect("create table");
+        let (res, clean) =
+            execute_read_only_query(&conn, "SELECT count(*) AS cnt FROM items", None, 1)
+                .expect("read-only query succeeds");
+        assert!(clean);
+        assert_eq!(res["rows"][0][0], json!(0));
+        assert!(execute_read_only_query(&conn, "INSERT INTO items VALUES (1)", None, 1).is_err());
     }
 }

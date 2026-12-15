@@ -1,0 +1,19 @@
+{
+  "id": 1,
+  "jsonrpc": "2.0",
+  "result": {
+    "affected_rows": 0,
+    "columns": [
+      "id",
+      "label"
+    ],
+    "pagination": null,
+    "rows": [
+      [
+        1,
+        "alpha"
+      ]
+    ],
+    "truncated": false
+  }
+}

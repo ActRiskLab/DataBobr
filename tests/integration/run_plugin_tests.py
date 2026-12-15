@@ -13,10 +13,11 @@ import tempfile
 import time
 from pathlib import Path
 
-LAB = Path(r"C:\Users\nodos\.gemini\antigravity\scratch\tabularis-lab")
-PG_EXE = LAB / "tabularis-postgresql-plugin" / "target" / "release" / "postgresql-plugin.exe"
-MSSQL_EXE = LAB / "tabularis-sqlserver-plugin" / "target" / "release" / "sqlserver-plugin.exe"
-DUCK_EXE = LAB / "tabularis-duckdb-plugin" / "target" / "release" / "tabularis-duckdb-plugin.exe"
+REPO_ROOT = Path(os.environ.get("DATABOBR_ROOT", Path(__file__).resolve().parents[2]))
+PG_EXE = Path(os.environ.get("DATABOBR_GREENPLUM_EXE", REPO_ROOT / "plugins" / "drivers" / "greenplum" / "target" / "release" / "databobr-greenplum-plugin.exe"))
+MSSQL_EXE = Path(os.environ.get("DATABOBR_SQLSERVER_EXE", REPO_ROOT / "plugins" / "drivers" / "sqlserver" / "target" / "release" / "sqlserver-plugin.exe"))
+DUCK_EXE = Path(os.environ.get("DATABOBR_DUCKDB_EXE", REPO_ROOT / "plugins" / "drivers" / "duckdb" / "target" / "release" / "tabularis-duckdb-plugin.exe"))
+OUT_DIR = Path(os.environ.get("DATABOBR_TEST_OUT", REPO_ROOT / "tests" / "integration" / ".out"))
 
 
 class RpcClient:
@@ -150,7 +151,8 @@ def run_mssql_suite(label: str, user: str, password: str) -> list[dict]:
         ("get_view_columns(risk.v_expected_loss_summary)", {"params": conn_params, "schema": "risk", "view_name": "v_expected_loss_summary"}),
         ("get_schema_snapshot(risk)", {"params": conn_params, "schema": "risk"}),
         ("execute_query(SELECT types)", {"params": conn_params, "schema": "risk", "query": "SELECT loan_id, client_inn, segment, principal_amt, pd_12m, row_guid, updated_at FROM risk.loan_portfolio ORDER BY loan_id", "limit": 50, "page": 1}),
-        ("execute_read_only_query(expected -32601)", {"params": conn_params, "schema": "risk", "query": "SELECT 1 AS ok", "limit": 10, "page": 1}),
+        ("execute_read_only_query(SELECT)", {"params": conn_params, "schema": "risk", "query": "SELECT 1 AS ok", "limit": 10, "page": 1}),
+        ("execute_read_only_query(BLOCK_DELETE)", {"params": conn_params, "schema": "core", "query": "DELETE FROM core.transactions WHERE tx_id = -1", "limit": 10, "page": 1}),
         ("explain_query(SHOWPLAN)", {"params": conn_params, "schema": "risk", "query": "SELECT * FROM risk.loan_portfolio WHERE segment = 'SME'", "analyze": False}),
     ]
 
@@ -208,7 +210,8 @@ def main():
     all_results.extend(run_mssql_suite("MSSQL2022 (RO analyst_ro)", "analyst_ro", "RoPassword123!"))
     all_results.extend(run_duckdb_suite())
 
-    out_path = LAB / "tests" / "plugin_results.json"
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    out_path = OUT_DIR / "plugin_results.json"
     out_path.write_text(json.dumps(all_results, indent=2, ensure_ascii=False), encoding="utf-8")
     print(f"\nSaved {len(all_results)} results to {out_path}")
 

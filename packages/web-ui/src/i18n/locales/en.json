@@ -578,6 +578,15 @@
       "formatDescription": "Used when an MCP tool call does not specify output_format. JSON preserves compatibility; TOON can reduce token usage."
     },
     "safety": {
+      "accessModeDefault": "Default MCP access mode",
+      "accessModeDefaultDesc": "Sets the default 4-tier access policy (read_only, sandbox_write, approve_for_me, full_access) for connections without an explicit override.",
+      "accessModeLegacyAuto": "Legacy (follow read-only toggle / approve_for_me)",
+      "accessModeReadOnly": "read_only (SELECT only, blocks TEMP & writes)",
+      "accessModeSandboxWrite": "sandbox_write (read everywhere, write only to TEMP / sandbox_*)",
+      "accessModeApproveForMe": "approve_for_me (writes outside sandbox_* require GUI approval)",
+      "accessModeFullAccess": "full_access (unrestricted within DB RBAC)",
+      "allowFullAccess": "Allow full_access mode for MCP",
+      "allowFullAccessDesc": "Disabled by default in corporate profiles. When off, full_access connections are automatically downgraded to approve_for_me for MCP.",
       "readOnlyTitle": "Read-only mode",
       "readOnlyDefault": "Make all MCP queries read-only",
       "readOnlyDefaultDesc": "Block any non-SELECT statement coming through MCP unless the connection is explicitly allowed below.",
@@ -1593,8 +1602,13 @@
     "configError": "Please configure AI provider in Settings and enter a prompt."
   },
   "newConnection": {
+    "accessMode": "AI / MCP access mode",
+    "accessModeReadOnlyHint": "Read-only connections always enforce read_only mode for AI and MCP.",
+    "allowedWriteSchemas": "Allowed write schemas (sandbox_*, exact names)",
+    "allowedWriteSchemasHint": "Comma-separated schema names or prefix_* wildcards permitted for autonomous writes in sandbox_write / approve_for_me.",
     "mcpApprovalMode": "MCP query approval",
     "mcpApprovalInherit": "Inherit global ({{mode}})",
+    "accessModeInherit": "Inherit global ({{mode}})",
     "mcpApprovalReadOnly": "This read-only connection blocks writes in every approval mode.",
     "ssmForwardHint": "Resolves to {{document}} - forwards to {{host}}:{{port}} through the managed node. Change the target address on the General tab; a loopback host means the node itself.",
     "ssmIamHint": "Requires ssm:StartSession on the target and on the resolved document.",

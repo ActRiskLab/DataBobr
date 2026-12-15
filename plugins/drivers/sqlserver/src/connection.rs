@@ -9,6 +9,8 @@ use crate::models::{ConnectionParams, DatabaseSelection};
 
 const CUSTOM_CA_ERROR: &str =
     "SQL Server custom CA files are not supported; use verify-full with the system trust store";
+pub const WINDOWS_AUTH_DISABLED_ERROR: &str =
+    "Windows Integrated Authentication (Kerberos/NTLM/SSPI) is disabled in DataBobr; use SQL Server authentication with TLS.";
 
 #[derive(Debug, Default, PartialEq)]
 struct ParsedConnectionString {
@@ -45,14 +47,18 @@ pub fn resolve_connection_params(params: &ConnectionParams) -> Result<Connection
         .transpose()?;
     if let Some(value) = resolved.extra.get("integrated_auth") {
         if parse_bool("integrated_auth", value)? {
-            resolved.integrated_auth = true;
+            return Err(WINDOWS_AUTH_DISABLED_ERROR.into());
         }
     }
 
     if let Some(value) = resolved.extra.get("ntlm") {
         if parse_bool("ntlm", value)? {
-            resolved.ntlm = true;
+            return Err(WINDOWS_AUTH_DISABLED_ERROR.into());
         }
+    }
+
+    if resolved.integrated_auth || resolved.ntlm {
+        return Err(WINDOWS_AUTH_DISABLED_ERROR.into());
     }
 
     let connection_string = params
@@ -124,35 +130,15 @@ pub fn resolve_connection_params(params: &ConnectionParams) -> Result<Connection
         )?;
 
         if let Some(integrated_auth) = parsed.integrated_auth {
-            if resolved.integrated_auth && !integrated_auth {
-                return Err(contradiction("integrated_auth", "true", "false", false));
+            if integrated_auth {
+                return Err(WINDOWS_AUTH_DISABLED_ERROR.into());
             }
-            resolved.integrated_auth = integrated_auth;
+            resolved.integrated_auth = false;
         }
     }
 
-    if resolved.integrated_auth
-        && (non_empty(resolved.username.clone()).is_some()
-            || non_empty(resolved.password.clone()).is_some())
-    {
-        return Err(
-            "SQL Server integrated authentication cannot be combined with a username or password"
-                .into(),
-        );
-    }
-    if resolved.ntlm {
-        if resolved.integrated_auth {
-            return Err(
-                "SQL Server NTLM authentication cannot be combined with integrated authentication"
-                    .into(),
-            );
-        }
-        if non_empty(resolved.username.clone()).is_none() {
-            return Err(
-                "SQL Server NTLM authentication requires a DOMAIN\\user or user@domain username"
-                    .into(),
-            );
-        }
+    if resolved.integrated_auth || resolved.ntlm {
+        return Err(WINDOWS_AUTH_DISABLED_ERROR.into());
     }
 
     Ok(resolved)
@@ -298,15 +284,16 @@ impl ParsedConnectionString {
             "sslkey" | "clientkey" => set_string(&mut self.ssl_key, value, "ssl_key")?,
             "integratedsecurity" | "trustedconnection" => {
                 let integrated = parse_bool(key, &value)?;
-                set_value(&mut self.integrated_auth, integrated, "integrated_auth")?;
+                if integrated {
+                    return Err(WINDOWS_AUTH_DISABLED_ERROR.into());
+                }
+                set_value(&mut self.integrated_auth, false, "integrated_auth")?;
             }
             "authentication" => {
                 if !value.eq_ignore_ascii_case("SqlPassword")
                     && !value.eq_ignore_ascii_case("NotSpecified")
                 {
-                    return Err(format!(
-                        "SQL Server authentication mode '{value}' is not supported; use SqlPassword"
-                    ));
+                    return Err(WINDOWS_AUTH_DISABLED_ERROR.into());
                 }
             }
             // These common client-side options do not change the server,
@@ -795,123 +782,70 @@ mod tests {
     }
 
     #[test]
-    fn integrated_security_sets_integrated_auth_flag() {
-        let resolved = resolve_connection_params(&params(
-            "Data Source=prod-db3.corp.isepankur.ee;Integrated Security=True;Persist Security Info=False;Pooling=False;MultipleActiveResultSets=False;Encrypt=True;TrustServerCertificate=True;Application Name=\"SQL Server Management Studio\";Command Timeout=0",
-        ))
-        .unwrap();
-
-        assert_eq!(resolved.host.as_deref(), Some("prod-db3.corp.isepankur.ee"));
-        assert!(resolved.integrated_auth);
-        assert_eq!(resolved.ssl_mode.as_deref(), Some("require"));
-    }
-
-    #[test]
-    fn trusted_connection_alias_also_sets_integrated_auth() {
-        let resolved =
-            resolve_connection_params(&params("Server=localhost;Trusted_Connection=Yes")).unwrap();
-        assert!(resolved.integrated_auth);
-    }
-
-    #[test]
-    fn integrated_auth_rejects_username_and_password() {
-        let secret = crate::common::random_secret();
-        for connection_string in [
-            "Server=localhost;Integrated Security=True;User Id=sa".to_string(),
-            format!("Server=localhost;Integrated Security=True;Password={secret}"),
+    fn integrated_security_and_trusted_connection_are_rejected() {
+        for cs in [
+            "Data Source=prod-db3.corp.isepankur.ee;Integrated Security=True;Encrypt=True;TrustServerCertificate=True",
+            "Server=localhost;Trusted_Connection=Yes",
+            "Server=localhost;Authentication=ActiveDirectoryIntegrated",
         ] {
-            let error = resolve_connection_params(&params(&connection_string)).unwrap_err();
-            assert!(error.contains("integrated authentication"), "{error}");
+            let error = resolve_connection_params(&params(cs)).unwrap_err();
+            assert!(
+                error.contains("Windows Integrated Authentication"),
+                "{error}"
+            );
         }
     }
 
     #[test]
-    fn extra_field_sets_integrated_auth_without_a_connection_string() {
-        let mut input = ConnectionParams {
+    fn extra_and_discrete_integrated_or_ntlm_flags_are_rejected() {
+        let mut integrated = ConnectionParams {
             host: Some("localhost".into()),
+            integrated_auth: true,
             ..Default::default()
         };
-        input.extra.insert("integrated_auth".into(), "true".into());
+        assert!(resolve_connection_params(&integrated)
+            .unwrap_err()
+            .contains("Windows Integrated Authentication"));
 
-        let resolved = resolve_connection_params(&input).unwrap();
-        assert!(resolved.integrated_auth);
-    }
+        integrated.integrated_auth = false;
+        integrated
+            .extra
+            .insert("integrated_auth".into(), "true".into());
+        assert!(resolve_connection_params(&integrated)
+            .unwrap_err()
+            .contains("Windows Integrated Authentication"));
 
-    #[test]
-    fn extra_field_sets_ntlm_and_keeps_the_credentials() {
-        let mut input = ConnectionParams {
+        let mut ntlm = ConnectionParams {
             host: Some("localhost".into()),
             username: Some(r"CONTOSO\alice".into()),
             password: Some(crate::common::random_secret()),
+            ntlm: true,
             ..Default::default()
         };
-        input.extra.insert("ntlm".into(), "true".into());
+        assert!(resolve_connection_params(&ntlm)
+            .unwrap_err()
+            .contains("Windows Integrated Authentication"));
 
-        let resolved = resolve_connection_params(&input).unwrap();
-        assert!(resolved.ntlm);
-        assert_eq!(resolved.username.as_deref(), Some(r"CONTOSO\alice"));
+        ntlm.ntlm = false;
+        ntlm.extra.insert("ntlm".into(), "true".into());
+        assert!(resolve_connection_params(&ntlm)
+            .unwrap_err()
+            .contains("Windows Integrated Authentication"));
     }
 
     #[test]
-    fn ntlm_requires_a_username() {
-        let mut input = ConnectionParams {
-            host: Some("localhost".into()),
-            ..Default::default()
-        };
-        input.extra.insert("ntlm".into(), "true".into());
-
-        let error = resolve_connection_params(&input).unwrap_err();
-        assert!(error.contains("requires"), "{error}");
-    }
-
-    #[test]
-    fn ntlm_cannot_be_combined_with_integrated_auth() {
-        let mut input = ConnectionParams {
-            host: Some("localhost".into()),
-            ..Default::default()
-        };
-        input.extra.insert("ntlm".into(), "true".into());
-        input.extra.insert("integrated_auth".into(), "true".into());
-
-        let error = resolve_connection_params(&input).unwrap_err();
-        assert!(error.contains("NTLM"), "{error}");
-    }
-
-    #[test]
-    fn extra_field_integrated_auth_also_rejects_username_and_password() {
-        let mut input = ConnectionParams {
-            host: Some("localhost".into()),
-            username: Some("sa".into()),
-            ..Default::default()
-        };
-        input.extra.insert("integrated_auth".into(), "true".into());
-
-        let error = resolve_connection_params(&input).unwrap_err();
-        assert!(error.contains("integrated authentication"), "{error}");
-    }
-
-    #[test]
-    fn extra_field_and_connection_string_agreeing_on_integrated_auth_is_accepted() {
-        let mut input = ConnectionParams {
-            connection_string: Some("Server=localhost;Integrated Security=True".into()),
-            ..Default::default()
-        };
-        input.extra.insert("integrated_auth".into(), "true".into());
-
-        let resolved = resolve_connection_params(&input).unwrap();
-        assert!(resolved.integrated_auth);
-    }
-
-    #[test]
-    fn extra_field_and_connection_string_disagreeing_on_integrated_auth_is_rejected() {
+    fn integrated_security_false_is_accepted_with_sql_auth() {
         let mut input = ConnectionParams {
             connection_string: Some("Server=localhost;Integrated Security=False".into()),
+            username: Some("sa".into()),
+            password: Some(crate::common::random_secret()),
             ..Default::default()
         };
-        input.extra.insert("integrated_auth".into(), "true".into());
+        input.extra.insert("integrated_auth".into(), "false".into());
 
-        let error = resolve_connection_params(&input).unwrap_err();
-        assert!(error.contains("integrated_auth"), "{error}");
+        let resolved = resolve_connection_params(&input).unwrap();
+        assert!(!resolved.integrated_auth);
+        assert!(!resolved.ntlm);
     }
 
     #[test]

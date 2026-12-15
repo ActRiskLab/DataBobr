@@ -34,7 +34,8 @@ import {
 import {TagSelector} from './NewConnectionModal/TagSelector';
 import {EnvironmentSelect} from './NewConnectionModal/EnvironmentSelect';
 import {McpApprovalSelect} from './NewConnectionModal/McpApprovalSelect';
-import type {McpApprovalMode} from '@/types/ai';
+import {AccessModeSelect} from './NewConnectionModal/AccessModeSelect';
+import type {AccessMode, McpApprovalMode} from '@/types/ai';
 import {usePlatformCapabilities} from '@/hooks/usePlatformCapabilities';
 import {useLocalAdminAccess} from '@/hooks/useLocalAdminAccess';
 import {choosePlatformSavePath, choosePlatformServerPath} from '@/platform/dialogs';
@@ -153,6 +154,8 @@ const paradigmAccent = (p: string): string => PARADIGM_ACCENT[p] ?? '#64748b';
 interface ConnectionParams {
     driver: string;
     read_only?: boolean;
+    access_mode?: AccessMode | null;
+    allowed_write_schemas?: string[];
     mcp_approval_mode?: McpApprovalMode | null;
     host?: string;
     port?: number;
@@ -2572,6 +2575,8 @@ export const NewConnectionModal = ({
                       ...initialConnection?.params,
                       driver,
                       mcp_approval_mode: formData.mcp_approval_mode,
+                      access_mode: formData.access_mode,
+                      allowed_write_schemas: formData.allowed_write_schemas,
                       // Initialization projects multi-database selections into UI state;
                       // provider metadata edits must keep the original binding intact.
                       database: initialConnection?.params.database ?? formData.database,
@@ -2622,7 +2627,11 @@ export const NewConnectionModal = ({
                     : withoutBlankSslMode(withInlineK8sPaths(paramsBase, inlinePaths.options))
             ) as ConnectionParams;
 
-            if (!localAdmin) delete params.mcp_approval_mode;
+            if (!localAdmin) {
+                delete params.mcp_approval_mode;
+                delete params.access_mode;
+                delete params.allowed_write_schemas;
+            }
 
             const saveAsRollbackState: SaveAsCredentialProfileRollbackState = {
                 createdProfileId: undefined,
@@ -3614,6 +3623,17 @@ export const NewConnectionModal = ({
         />
     );
 
+    const accessModeField = localAdmin && (
+        <AccessModeSelect
+            value={formData.access_mode}
+            globalMode={settings.mcpAccessModeDefault}
+            allowedWriteSchemas={formData.allowed_write_schemas}
+            readOnly={formData.read_only === true || activeDriver?.capabilities.readonly === true}
+            onChangeMode={(mode) => updateField('access_mode', mode)}
+            onChangeAllowedSchemas={(schemas) => updateField('allowed_write_schemas', schemas)}
+        />
+    );
+
     // ── rendered Advanced tab content (driver-specific options + startup SQL) ──
     const advancedTabContent = (
         <div className="space-y-4">
@@ -3644,6 +3664,7 @@ export const NewConnectionModal = ({
                 </p>
             </div>
             {mcpApprovalField}
+            {accessModeField}
             {/* MySQL: PIPES_AS_CONCAT compatibility (Vitess/PlanetScale) */}
             {driver === 'mysql' && (
                 <div className="flex flex-col gap-1">

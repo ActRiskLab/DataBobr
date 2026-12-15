@@ -86,7 +86,7 @@ import type {
     TabularisChildProcess,
 } from '@/types/operations';
 import type {McpClientStatus} from '@/types/mcp';
-import type {McpApprovalMode} from '@/types/ai';
+import type {AccessMode, McpApprovalMode} from '@/types/ai';
 import type {
     LocalThemePreview,
     NativeThemeCatalog,
@@ -189,6 +189,10 @@ export type UiStateSetOutcome =
 
 export interface ConnectionParameters {
     read_only?: boolean;
+    /** Access mode policy for AI / MCP clients. `null` / omitted inherits global default. */
+    access_mode?: AccessMode | null;
+    /** Schemas (exact names or `prefix_*`) permitted in `sandbox_write` / autonomous `approve_for_me`. */
+    allowed_write_schemas?: string[];
     /** Omit to preserve the current override on edit; send null to inherit. */
     mcp_approval_mode?: McpApprovalMode | null;
     driver: string;

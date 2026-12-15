@@ -360,6 +360,96 @@ async fn fetch_distribution_policy(
     Ok(parse_distribution_policy(&policytype, dist_columns))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GpSegmentSummary {
+    pub total_segments: usize,
+    pub up_segments: usize,
+    pub down_segments: usize,
+    pub primary_segments: usize,
+    pub mirror_segments: usize,
+    pub coordinator_segments: usize,
+    pub hosts: Vec<String>,
+}
+
+pub(crate) fn gp_segment_configuration_sql() -> &'static str {
+    "SELECT content::int4 AS content, role::text AS role, status::text AS status, mode::text AS mode, hostname::text AS hostname \
+     FROM pg_catalog.gp_segment_configuration \
+     ORDER BY content, role"
+}
+
+pub(crate) fn summarize_gp_segment_rows(rows: &[(i32, &str, &str, &str, &str)]) -> GpSegmentSummary {
+    let mut up_segments = 0;
+    let mut down_segments = 0;
+    let mut primary_segments = 0;
+    let mut mirror_segments = 0;
+    let mut coordinator_segments = 0;
+    let mut hosts = std::collections::BTreeSet::new();
+
+    for &(content, role, status, _mode, hostname) in rows {
+        if status.trim().eq_ignore_ascii_case("u") {
+            up_segments += 1;
+        } else {
+            down_segments += 1;
+        }
+        if content < 0 {
+            coordinator_segments += 1;
+        } else if role.trim().eq_ignore_ascii_case("p") {
+            primary_segments += 1;
+        } else if role.trim().eq_ignore_ascii_case("m") {
+            mirror_segments += 1;
+        }
+        let host = hostname.trim();
+        if !host.is_empty() {
+            hosts.insert(host.to_string());
+        }
+    }
+
+    GpSegmentSummary {
+        total_segments: rows.len(),
+        up_segments,
+        down_segments,
+        primary_segments,
+        mirror_segments,
+        coordinator_segments,
+        hosts: hosts.into_iter().collect(),
+    }
+}
+
+/// Best-effort introspection of `pg_catalog.gp_segment_configuration` on Greenplum.
+/// Returns `None` on plain PostgreSQL or if the catalog is inaccessible.
+pub(crate) async fn fetch_gp_segment_summary(
+    conn_params: &ConnectionParams,
+) -> Option<GpSegmentSummary> {
+    let info = client::get_server_info(conn_params).await.ok()?;
+    if !info.is_greenplum {
+        return None;
+    }
+    let rows = match client::query_rows(conn_params, gp_segment_configuration_sql(), &[]).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            log::debug!("Greenplum: skipping gp_segment_configuration summary: {e}");
+            return None;
+        }
+    };
+    let parsed: Vec<(i32, String, String, String, String)> = rows
+        .iter()
+        .map(|row| {
+            (
+                row.try_get::<_, i32>("content").unwrap_or(-1),
+                row.try_get::<_, String>("role").unwrap_or_default(),
+                row.try_get::<_, String>("status").unwrap_or_default(),
+                row.try_get::<_, String>("mode").unwrap_or_default(),
+                row.try_get::<_, String>("hostname").unwrap_or_default(),
+            )
+        })
+        .collect();
+    let borrowed: Vec<(i32, &str, &str, &str, &str)> = parsed
+        .iter()
+        .map(|(c, r, s, m, h)| (*c, r.as_str(), s.as_str(), m.as_str(), h.as_str()))
+        .collect();
+    Some(summarize_gp_segment_rows(&borrowed))
+}
+
 /// DDL for an *existing* table, as used by the host's `dump_database` to
 /// write a schema-preserving dump. On PostgreSQL mirrors the built-in driver's
 /// `get_table_ddl` byte-for-byte; on Greenplum appends the table's

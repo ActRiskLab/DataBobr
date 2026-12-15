@@ -54,29 +54,19 @@ fn build_config_empty_credentials_do_not_panic() {
 }
 
 #[test]
-fn build_config_accepts_integrated_auth_without_credentials() {
-    let mut params = base_params(Some("localhost"), Some(1433), "master");
-    params.username = None;
-    params.password = None;
-    params.integrated_auth = true;
-    assert!(build_config(&params, &PluginSettings::default()).is_ok());
-}
+fn build_config_rejects_integrated_auth_and_ntlm() {
+    let mut integrated = base_params(Some("localhost"), Some(1433), "master");
+    integrated.username = None;
+    integrated.password = None;
+    integrated.integrated_auth = true;
+    let err = build_config(&integrated, &PluginSettings::default()).unwrap_err();
+    assert!(err.contains("Windows Integrated Authentication"), "{err}");
 
-#[test]
-fn build_config_accepts_ntlm_credentials() {
-    let mut params = base_params(Some("localhost"), Some(1433), "master");
-    params.username = Some(r"CONTOSO\alice".into());
-    params.ntlm = true;
-    assert!(build_config(&params, &PluginSettings::default()).is_ok());
-}
-
-#[test]
-fn build_config_rejects_a_malformed_ntlm_username() {
-    let mut params = base_params(Some("localhost"), Some(1433), "master");
-    params.username = Some(r"CONTOSO\alice\bob".into());
-    params.ntlm = true;
-    let error = build_config(&params, &PluginSettings::default()).unwrap_err();
-    assert!(error.contains("NTLM username"), "{error}");
+    let mut ntlm = base_params(Some("localhost"), Some(1433), "master");
+    ntlm.username = Some(r"CONTOSO\alice".into());
+    ntlm.ntlm = true;
+    let err = build_config(&ntlm, &PluginSettings::default()).unwrap_err();
+    assert!(err.contains("Windows Integrated Authentication"), "{err}");
 }
 
 #[test]

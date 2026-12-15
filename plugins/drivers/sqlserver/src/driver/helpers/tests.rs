@@ -538,3 +538,43 @@ fn paginated_query_ignores_order_words_in_literals_and_comments() {
         );
     }
 }
+
+#[test]
+fn validate_tsql_read_only_accepts_select_cte_and_values() {
+    for query in [
+        "SELECT 1",
+        "SELECT id, name FROM dbo.users WHERE status = 'delete';",
+        "/* comment */ WITH cte AS (SELECT id FROM dbo.orders) SELECT * FROM cte;",
+        "SELECT 'INSERT INTO t VALUES (1)' AS sample -- EXEC sp_who",
+        "VALUES (1, 'a'), (2, 'b')",
+    ] {
+        validate_tsql_read_only(query).expect(query);
+    }
+}
+
+#[test]
+fn validate_tsql_read_only_rejects_writes_ddl_exec_into_and_txn_control() {
+    for query in [
+        "",
+        "   -- just a comment",
+        "INSERT INTO dbo.t VALUES (1)",
+        "UPDATE dbo.t SET a = 1",
+        "DELETE FROM dbo.t",
+        "DROP TABLE dbo.t",
+        "CREATE TABLE #tmp (id INT)",
+        "SELECT * INTO dbo.copy FROM dbo.t",
+        "WITH cte AS (SELECT 1 AS a) DELETE FROM dbo.t",
+        "EXEC sp_executesql N'SELECT 1'",
+        "BEGIN TRANSACTION; SELECT 1",
+        "SELECT 1; COMMIT TRANSACTION",
+        "SELECT 1; ROLLBACK",
+        "SET IMPLICIT_TRANSACTIONS ON",
+        "USE master; SELECT 1",
+        "SELECT * FROM OPENROWSET('SQLNCLI', '...', 'SELECT 1')",
+    ] {
+        assert!(
+            validate_tsql_read_only(query).is_err(),
+            "expected read-only rejection for: {query}"
+        );
+    }
+}

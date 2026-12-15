@@ -4,26 +4,20 @@
   "version": "0.4.0",
   "min_runtime_version": "0.36.0",
   "kind": "driver",
-  "description": "Local DuckDB and MotherDuck databases",
+  "description": "Local DuckDB analytical engine and session cache",
   "icon": "https://raw.githubusercontent.com/TabularisDB/tabularis-duckdb-plugin/main/duckdb-logo.png",
   "engine": "duckdb",
   "paradigms": [
     "sql"
   ],
   "executable": "tabularis-duckdb-plugin",
-  "ui_extensions": [
-    {
-      "slot": "connection-modal.actions",
-      "module": "ui/motherduck.js",
-      "api_version": "0.4.1"
-    }
-  ],
   "capabilities": {
     "schemas": false,
     "views": true,
     "routines": false,
     "file_based": true,
     "in_memory": true,
+    "read_only_queries": true,
     "data_files": [
       "csv",
       "tsv",

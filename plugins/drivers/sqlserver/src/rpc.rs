@@ -115,6 +115,7 @@ pub async fn handle_line(line: &str) -> Value {
 
         // Query execution.
         "execute_query" => query::execute_query(id, &params).await,
+        "execute_read_only_query" => query::execute_read_only_query(id, &params).await,
         "execute_query_batch" => query::execute_query_batch(id, &params).await,
         "explain_query" => query::explain_query(id, &params).await,
 
@@ -262,6 +263,7 @@ mod tests {
         "get_routine_edit_script",
         "drop_routine",
         "execute_query",
+        "execute_read_only_query",
         "execute_query_batch",
         "explain_query",
         "insert_record",
@@ -437,5 +439,52 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn execute_read_only_query_rejects_write_and_windows_auth() {
+        let write_req = json!({
+            "jsonrpc": "2.0",
+            "method": "execute_read_only_query",
+            "id": 12,
+            "params": {
+                "params": {
+                    "driver": "sqlserver",
+                    "host": "localhost",
+                    "port": 1433,
+                    "username": "sa",
+                    "password": "secret",
+                    "database": "master"
+                },
+                "query": "DELETE FROM dbo.users"
+            }
+        });
+        let write_resp = handle_line_on_worker_stack(write_req.to_string());
+        assert_eq!(write_resp["error"]["code"], -32000);
+        assert!(write_resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("read-only"));
+
+        let auth_req = json!({
+            "jsonrpc": "2.0",
+            "method": "execute_read_only_query",
+            "id": 13,
+            "params": {
+                "params": {
+                    "driver": "sqlserver",
+                    "host": "localhost",
+                    "integrated_auth": true,
+                    "database": "master"
+                },
+                "query": "SELECT 1"
+            }
+        });
+        let auth_resp = handle_line_on_worker_stack(auth_req.to_string());
+        assert_eq!(auth_resp["error"]["code"], -32000);
+        assert!(auth_resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Windows Integrated Authentication"));
     }
 }

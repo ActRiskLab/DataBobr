@@ -9,7 +9,9 @@ import {
     SettingButtonGroup,
     SettingNumberInput,
 } from '@/components/settings/SettingControls';
-import type {McpApprovalMode} from '@/types/ai';
+import type {AccessMode, McpApprovalMode} from '@/types/ai';
+import {Select} from '@/components/ui/Select';
+import {ACCESS_MODE_LABELS, parseAccessMode} from '@/components/modals/NewConnectionModal/AccessModeSelect';
 import {useTabularisClient} from '@/hooks/useTabularisClient';
 
 interface ConnectionItem {
@@ -34,6 +36,8 @@ export function McpSafetySection() {
     const outputFormat = settings.mcpOutputFormat ?? 'json';
     const readonlyDefault = settings.mcpReadonlyDefault ?? false;
     const overrideList = settings.mcpReadonlyConnections ?? [];
+    const accessModeDefault = parseAccessMode(settings.mcpAccessModeDefault) ?? null;
+    const allowMcpFullAccess = settings.allowMcpFullAccess ?? false;
     const approvalMode = (settings.mcpApprovalMode ?? 'writes_only') as McpApprovalMode;
     const approvalTimeout = settings.mcpApprovalTimeoutSeconds ?? 120;
     const preflightExplain = settings.mcpPreflightExplain ?? true;
@@ -73,6 +77,54 @@ export function McpSafetySection() {
                 title={t('mcp.safety.readOnlyTitle')}
                 icon={<Lock size={14} className="text-accent-warning" />}
             >
+                <SettingRow
+                    label={t('mcp.safety.accessModeDefault', {
+                        defaultValue: 'Default MCP access mode',
+                    })}
+                    description={t('mcp.safety.accessModeDefaultDesc', {
+                        defaultValue:
+                            'Sets the default 4-tier access policy (read_only, sandbox_write, approve_for_me, full_access) for connections without an explicit override.',
+                    })}
+                >
+                    <Select
+                        ariaLabel={t('mcp.safety.accessModeDefault', {
+                            defaultValue: 'Default MCP access mode',
+                        })}
+                        variant="form"
+                        value={accessModeDefault ?? ''}
+                        onChange={(next) =>
+                            updateSetting('mcpAccessModeDefault', parseAccessMode(next))
+                        }
+                        options={['', ...Object.keys(ACCESS_MODE_LABELS)]}
+                        labels={{
+                            '': t('mcp.safety.accessModeLegacyAuto', {
+                                defaultValue: 'Legacy (follow read-only toggle / approve_for_me)',
+                            }),
+                            ...Object.fromEntries(
+                                Object.entries(ACCESS_MODE_LABELS).map(([mode, label]) => [
+                                    mode,
+                                    t(label, {defaultValue: mode}),
+                                ]),
+                            ),
+                        }}
+                    />
+                </SettingRow>
+
+                <SettingRow
+                    label={t('mcp.safety.allowFullAccess', {
+                        defaultValue: 'Allow full_access mode for MCP',
+                    })}
+                    description={t('mcp.safety.allowFullAccessDesc', {
+                        defaultValue:
+                            'Disabled by default in corporate profiles. When off, full_access connections are automatically downgraded to approve_for_me for MCP.',
+                    })}
+                >
+                    <SettingToggle
+                        checked={allowMcpFullAccess}
+                        onChange={(v) => updateSetting('allowMcpFullAccess', v)}
+                    />
+                </SettingRow>
+
                 <SettingRow
                     label={t('mcp.safety.readOnlyDefault')}
                     description={t('mcp.safety.readOnlyDefaultDesc')}

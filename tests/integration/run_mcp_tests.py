@@ -11,22 +11,31 @@ import threading
 import time
 from pathlib import Path
 
-LAB = Path(r"C:\Users\nodos\.gemini\antigravity\scratch\tabularis-lab")
-TABULARIS_EXE = LAB / "prebuilt" / "tabularis-portable" / "tabularis.exe"
-DATA_DIR = LAB / "tmp_config_mcp"
-APPDATA_PLUGINS = Path(os.environ["APPDATA"]) / "tabularis" / "plugins" / "drivers"
-STDERR_LOG = LAB / "tests" / "mcp_stderr.log"
+REPO_ROOT = Path(os.environ.get("DATABOBR_ROOT", Path(__file__).resolve().parents[2]))
+DATABOBR_EXE = Path(os.environ.get(
+    "DATABOBR_EXE",
+    REPO_ROOT / "src-tauri" / "target" / "release" / "databobr.exe",
+))
+OUT_DIR = Path(os.environ.get("DATABOBR_TEST_OUT", REPO_ROOT / "tests" / "integration" / ".out"))
+DATA_DIR = OUT_DIR / "tmp_config_mcp"
+APPDATA_PLUGINS = DATA_DIR / "plugins" / "drivers"
+STDERR_LOG = OUT_DIR / "mcp_stderr.log"
 
 
 def stage_plugins():
-    pg_dir = APPDATA_PLUGINS / "postgresql"
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    gp_dir = APPDATA_PLUGINS / "greenplum"
     mssql_dir = APPDATA_PLUGINS / "sqlserver"
-    pg_dir.mkdir(parents=True, exist_ok=True)
+    duck_dir = APPDATA_PLUGINS / "duckdb"
+    gp_dir.mkdir(parents=True, exist_ok=True)
     mssql_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(LAB / "tabularis-postgresql-plugin" / ".tabularium", pg_dir / ".tabularium")
-    shutil.copy2(LAB / "tabularis-postgresql-plugin" / "target" / "release" / "postgresql-plugin.exe", pg_dir / "postgresql-plugin.exe")
-    shutil.copy2(LAB / "tabularis-sqlserver-plugin" / ".tabularium", mssql_dir / ".tabularium")
-    shutil.copy2(LAB / "tabularis-sqlserver-plugin" / "target" / "release" / "sqlserver-plugin.exe", mssql_dir / "sqlserver-plugin.exe")
+    duck_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(REPO_ROOT / "plugins" / "drivers" / "greenplum" / ".tabularium", gp_dir / ".tabularium")
+    shutil.copy2(REPO_ROOT / "plugins" / "drivers" / "greenplum" / "target" / "release" / "databobr-greenplum-plugin.exe", gp_dir / "databobr-greenplum-plugin.exe")
+    shutil.copy2(REPO_ROOT / "plugins" / "drivers" / "sqlserver" / ".tabularium", mssql_dir / ".tabularium")
+    shutil.copy2(REPO_ROOT / "plugins" / "drivers" / "sqlserver" / "target" / "release" / "sqlserver-plugin.exe", mssql_dir / "sqlserver-plugin.exe")
+    shutil.copy2(REPO_ROOT / "plugins" / "drivers" / "duckdb" / ".tabularium", duck_dir / ".tabularium")
+    shutil.copy2(REPO_ROOT / "plugins" / "drivers" / "duckdb" / "target" / "release" / "tabularis-duckdb-plugin.exe", duck_dir / "tabularis-duckdb-plugin.exe")
 
 
 def stage_config():
@@ -92,12 +101,13 @@ def stage_config():
 class McpClient:
     def __init__(self):
         env = os.environ.copy()
+        env["DATABOBR_DATA_DIR"] = str(DATA_DIR)
         env["TABULARIS_DATA_DIR"] = str(DATA_DIR)
         env["TABULARIS_DISABLE_PLUGIN_AUTO_INSTALL"] = "1"
         env["TABULARIS_SECRET_STORE"] = "file"
         self.stderr_fh = open(STDERR_LOG, "w", encoding="utf-8", errors="replace")
         self.proc = subprocess.Popen(
-            [str(TABULARIS_EXE), "--mcp"],
+            [str(DATABOBR_EXE), "--mcp"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=self.stderr_fh,
@@ -261,7 +271,7 @@ def main():
             "listening_tcp_ports": ports,
             "results": results,
         }
-        (LAB / "tests" / "mcp_results.json").write_text(json.dumps(out_summary, indent=2, ensure_ascii=False), encoding="utf-8")
+        (OUT_DIR / "mcp_results.json").write_text(json.dumps(out_summary, indent=2, ensure_ascii=False), encoding="utf-8")
         print(f"\n[DONE] stray_stdout={len(stray_stdout)}, listening_ports={len(ports)}. Saved mcp_results.json", flush=True)
     finally:
         mcp.close()

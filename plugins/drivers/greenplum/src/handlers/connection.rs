@@ -33,7 +33,21 @@ pub async fn ping(id: Value, params: &Value) -> Value {
 pub async fn test_connection(id: Value, params: &Value) -> Value {
     let conn_params = ConnectionParams::from_value(inner_params(params));
     match client::test_connection(&conn_params).await {
-        Ok(()) => ok_response(id, Value::Null),
+        Ok(()) => {
+            if let Some(summary) = crate::handlers::metadata::fetch_gp_segment_summary(&conn_params).await {
+                log::info!(
+                    "Greenplum cluster detected: {} segments ({} up, {} down, {} primary, {} mirror, {} coordinator) across {:?}",
+                    summary.total_segments,
+                    summary.up_segments,
+                    summary.down_segments,
+                    summary.primary_segments,
+                    summary.mirror_segments,
+                    summary.coordinator_segments,
+                    summary.hosts
+                );
+            }
+            ok_response(id, Value::Null)
+        }
         Err(e) => error_response(id, -32603, &e),
     }
 }

@@ -4,19 +4,18 @@
 //! protocol implementation behind a tiberius-compatible API) via a custom
 //! deadpool manager.
 //!
-//! Auth is username/password or Windows/Kerberos (`integrated_auth`). TLS
-//! uses Tabularis' shared `ssl_mode`: `disable` turns encryption off,
+//! Auth is strictly SQL Server authentication (`AuthMethod::sql_server`).
+//! Windows Integrated / Kerberos / NTLM authentication is disabled in DataBobr.
+//! TLS uses Tabularis' shared `ssl_mode`: `disable` turns encryption off,
 //! `verify-full` requires the system trust store and hostname verification,
 //! `require` encrypts while accepting the server certificate, and `prefer`
 //! requests encrypted local-development-compatible connections.
 
 use std::future::Future;
-use std::sync::Arc;
 use std::time::Duration;
 
-use crate::connection::{custom_ca_error, resolve_connection_params};
+use crate::connection::{custom_ca_error, resolve_connection_params, WINDOWS_AUTH_DISABLED_ERROR};
 use crate::driver::error::{bridge_error_requires_discard, format_bridge_error};
-use crate::driver::ntlm::NtlmProvider;
 use crate::models::ConnectionParams;
 use crate::settings::PluginSettings;
 use deadpool::managed::{Manager, Metrics, RecycleError, RecycleResult};
@@ -104,6 +103,47 @@ impl BridgeConnection {
 
     pub fn inner_mut(&mut self) -> &mut TdsClient {
         self.client.inner_mut()
+    }
+
+    pub fn has_active_transaction(&mut self) -> bool {
+        self.client.inner_mut().has_active_transaction()
+    }
+
+    pub async fn begin_read_only_transaction(&mut self) -> Result<(), String> {
+        let result = self.simple_query_raw("BEGIN TRANSACTION").await;
+        match result {
+            Ok(query_result) => {
+                query_result.into_results();
+                Ok(())
+            }
+            Err(error) => {
+                self.recyclable = false;
+                Err(format_bridge_error(&error, Some(&self.ssl_mode)))
+            }
+        }
+    }
+
+    pub async fn rollback_read_only_transaction(&mut self) -> Result<(), String> {
+        let result = self
+            .simple_query_raw("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION")
+            .await;
+        match result {
+            Ok(query_result) => {
+                query_result.into_results();
+                if self.client.inner_mut().has_active_transaction() {
+                    self.recyclable = false;
+                }
+                Ok(())
+            }
+            Err(error) => {
+                self.recyclable = false;
+                Err(format_bridge_error(&error, Some(&self.ssl_mode)))
+            }
+        }
+    }
+
+    pub fn mark_unrecyclable(&mut self) {
+        self.recyclable = false;
     }
 
     pub fn query_timeout_seconds(&self) -> Option<u32> {
@@ -196,32 +236,24 @@ impl Manager for BridgeManager {
 /// Build a `mssql_tiberius_bridge::Config` from Tabularis `ConnectionParams`.
 ///
 /// Consumes the shared connection fields used by current Tabularis drivers.
-/// Uses `AuthMethod::Integrated` when `integrated_auth` is set, the same with
-/// an [`NtlmProvider`] when `ntlm` is set, else username/password. TLS maps `ssl_mode` onto the bridge's encryption policy.
+/// Enforces SQL Server authentication + TLS; Windows Integrated / NTLM / SSPI
+/// authentication is explicitly disabled.
 pub fn build_config(
     params: &ConnectionParams,
     settings: &PluginSettings,
 ) -> Result<Config, String> {
     let params = resolve_connection_params(params)?;
+    if params.integrated_auth || params.ntlm {
+        return Err(WINDOWS_AUTH_DISABLED_ERROR.into());
+    }
     let mut cfg = Config::new();
     cfg.host(params.host.as_deref().unwrap_or("localhost"));
     cfg.port(params.port.unwrap_or(1433));
     cfg.database(params.database.primary());
-    if params.integrated_auth {
-        cfg.authentication(AuthMethod::Integrated);
-    } else if params.ntlm {
-        let provider = NtlmProvider::new(
-            params.username.as_deref().unwrap_or(""),
-            params.password.as_deref().unwrap_or(""),
-        )?;
-        cfg.authentication(AuthMethod::Integrated)
-            .security_context_provider(Arc::new(provider));
-    } else {
-        cfg.authentication(AuthMethod::sql_server(
-            params.username.as_deref().unwrap_or("sa"),
-            params.password.as_deref().unwrap_or(""),
-        ));
-    }
+    cfg.authentication(AuthMethod::sql_server(
+        params.username.as_deref().unwrap_or("sa"),
+        params.password.as_deref().unwrap_or(""),
+    ));
     cfg.application_name(&settings.application_name);
 
     if params

@@ -578,6 +578,15 @@
       "formatDescription": "Используется, когда вызов инструмента MCP не задаёт output_format. JSON сохраняет совместимость; TOON может сократить расход токенов."
     },
     "safety": {
+      "accessModeDefault": "Режим доступа MCP по умолчанию",
+      "accessModeDefaultDesc": "Задаёт политику 4 уровней доступа (read_only, sandbox_write, approve_for_me, full_access) для подключений без явного переопределения.",
+      "accessModeLegacyAuto": "Совместимый режим (по флагу только чтение / approve_for_me)",
+      "accessModeReadOnly": "read_only (только SELECT, запрет TEMP и записи)",
+      "accessModeSandboxWrite": "sandbox_write (чтение везде, запись только в TEMP / sandbox_*)",
+      "accessModeApproveForMe": "approve_for_me (запись вне sandbox_* требует GUI-подтверждения)",
+      "accessModeFullAccess": "full_access (без клиентских ограничений сверх DB RBAC)",
+      "allowFullAccess": "Разрешить full_access для MCP",
+      "allowFullAccessDesc": "По умолчанию отключено в корпоративном профиле. Когда выключено, подключения в full_access автоматически понижаются до approve_for_me для MCP.",
       "readOnlyTitle": "Режим только для чтения",
       "readOnlyDefault": "Все MCP-запросы только для чтения",
       "readOnlyDefaultDesc": "Блокировать любые не-SELECT запросы через MCP, если подключение явно не разрешено ниже.",
@@ -1524,8 +1533,13 @@
     "configError": "Настройте AI-провайдера в разделе «Настройки» и введите запрос."
   },
   "newConnection": {
+    "accessMode": "Режим доступа AI / MCP",
+    "accessModeReadOnlyHint": "Подключения только для чтения всегда применяют режим read_only для AI и MCP.",
+    "allowedWriteSchemas": "Разрешённые схемы для записи (sandbox_*, точные имена)",
+    "allowedWriteSchemasHint": "Список схем или шаблонов prefix_* через запятую, куда разрешена автономная запись в sandbox_write / approve_for_me.",
     "mcpApprovalMode": "Подтверждение запросов MCP",
     "mcpApprovalInherit": "Использовать общую настройку ({{mode}})",
+    "accessModeInherit": "Использовать общую настройку ({{mode}})",
     "mcpApprovalReadOnly": "Это подключение доступно только для чтения: запись блокируется во всех режимах подтверждения.",
     "ssmForwardHint": "Разрешается в {{document}} - пробрасывает на {{host}}:{{port}} через управляемый узел. Адрес назначения меняется на вкладке «Общие»; локальный хост означает сам узел.",
     "ssmIamHint": "Требуется ssm:StartSession для цели и для выбранного документа.",

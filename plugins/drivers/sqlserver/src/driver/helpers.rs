@@ -624,5 +624,88 @@ fn contains_top_level_order_by(query: &str) -> bool {
         .any(|pair| pair[0] == "ORDER" && pair[1] == "BY")
 }
 
+/// Validates that `query` is strictly read-only for `execute_read_only_query`.
+/// Rejects transaction control, DDL/DML, `SELECT ... INTO`, `EXEC`, `SET`,
+/// `USE`, `DBCC`, and multi-statement batches containing non-read operations.
+pub fn validate_tsql_read_only(query: &str) -> Result<(), String> {
+    let masked = code_mask(query);
+    let statements = top_level_statements(&masked);
+    if statements.is_empty() {
+        return Err("SQL Server read-only query is empty".to_string());
+    }
+
+    const FORBIDDEN_TOP_LEVEL_KEYWORDS: &[&str] = &[
+        "COMMIT",
+        "ROLLBACK",
+        "SAVE",
+        "EXEC",
+        "EXECUTE",
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "MERGE",
+        "CREATE",
+        "ALTER",
+        "DROP",
+        "TRUNCATE",
+        "GRANT",
+        "REVOKE",
+        "DENY",
+        "BULK",
+        "WRITETEXT",
+        "UPDATETEXT",
+        "BACKUP",
+        "RESTORE",
+        "DBCC",
+        "SHUTDOWN",
+        "RECONFIGURE",
+        "USE",
+        "SET",
+        "KILL",
+        "OPENROWSET",
+        "OPENDATASOURCE",
+        "OPENQUERY",
+    ];
+
+    for statement in statements {
+        let words = top_level_words(&statement);
+        let Some((operation_index, operation)) = statement_operation(&words) else {
+            return Err("SQL Server read-only query contains an empty statement".to_string());
+        };
+
+        let allowed_op = match operation {
+            "SELECT" => !select_has_top_level_into(&words, operation_index),
+            "VALUES" | "SHOWPLAN" | "EXPLAIN" => true,
+            _ => false,
+        };
+        if !allowed_op {
+            return Err(format!(
+                "Statement '{operation}' is not permitted in protected read-only mode"
+            ));
+        }
+
+        if let Some(forbidden) = words
+            .iter()
+            .find(|word| FORBIDDEN_TOP_LEVEL_KEYWORDS.contains(&word.as_str()))
+        {
+            return Err(format!(
+                "Keyword '{forbidden}' is not permitted in protected read-only mode"
+            ));
+        }
+
+        if words.windows(2).any(|pair| {
+            pair[0] == "BEGIN"
+                && matches!(pair[1].as_str(), "TRAN" | "TRANSACTION" | "DISTRIBUTED")
+        }) {
+            return Err(
+                "Transaction control statements are not permitted in protected read-only mode"
+                    .to_string(),
+            );
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests;

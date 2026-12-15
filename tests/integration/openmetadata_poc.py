@@ -4,13 +4,15 @@ Test Suite C: Live OpenMetadata 2.1.1 REST API + MCP Endpoint + Local SQLite Cac
 """
 import base64
 import json
+import os
 import sqlite3
 import urllib.error
 import urllib.request
 from pathlib import Path
 
-LAB = Path(r"C:\Users\nodos\.gemini\antigravity\scratch\tabularis-lab")
-BASE = "http://127.0.0.1:8585"
+REPO_ROOT = Path(os.environ.get("DATABOBR_ROOT", Path(__file__).resolve().parents[2]))
+OUT_DIR = Path(os.environ.get("DATABOBR_TEST_OUT", REPO_ROOT / "tests" / "integration" / ".out"))
+BASE = os.environ.get("OPENMETADATA_URL", "http://127.0.0.1:8585")
 
 
 def http_req(method: str, path: str, data=None, headers=None):
@@ -188,8 +190,9 @@ def main():
             }, mcp_headers)
             print(f"  [MCP tools/call search_metadata] HTTP {st_call}: {call_body[:400]}")
 
-    # 7. Sync OpenMetadata REST -> Local SQLite Cache (PoC for Tabularis integration)
-    cache_path = LAB / "tests" / "tmp_om_cache.sqlite"
+    # 7. Sync OpenMetadata REST -> Local SQLite Cache (PoC for DataBobr integration)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    cache_path = OUT_DIR / "tmp_om_cache.sqlite"
     if cache_path.exists():
         cache_path.unlink()
     conn = sqlite3.connect(cache_path)
@@ -240,7 +243,7 @@ def main():
             "related_lineage": json.loads(row[3]),
         } if row else None,
     }
-    (LAB / "tests" / "om_poc_results.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    (OUT_DIR / "om_poc_results.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
     print(f"\n[OK] Synced OpenMetadata into {cache_path} and saved summary to om_poc_results.json")
 
 

@@ -363,7 +363,7 @@ fn every_recorded_result_deserializes_into_the_host_target() {
     assert_deserializes::<DbPrivilegeCatalog>(&["get_db_privilege_catalog"], &mut checked);
     assert_deserializes::<Vec<DbUserInfo>>(&["get_db_users"], &mut checked);
     assert_deserializes::<Vec<DbUserGrantSet>>(&["get_db_user_privileges"], &mut checked);
-    assert_deserializes::<QueryResult>(&["execute_query"], &mut checked);
+    assert_deserializes::<QueryResult>(&["execute_query", "execute_read_only_query"], &mut checked);
     assert_deserializes::<Vec<BatchStatementResult>>(&["execute_query_batch"], &mut checked);
     assert_deserializes::<RawExplainOutput>(&["explain_query"], &mut checked);
 

@@ -374,6 +374,26 @@ pub async fn execute_query(
     execute_on_connection(&mut conn, query, limit, page).await
 }
 
+pub async fn execute_read_only_query(
+    params: &ConnectionParams,
+    query: &str,
+    limit: Option<u32>,
+    page: u32,
+) -> Result<QueryResult, String> {
+    helpers::validate_tsql_read_only(query)?;
+    let mut conn = acquire(params).await?;
+    conn.begin_read_only_transaction().await?;
+    let outcome = execute_on_connection(&mut conn, query, limit, page).await;
+    if let Err(rollback_err) = conn.rollback_read_only_transaction().await {
+        conn.mark_unrecyclable();
+        eprintln!("SQL Server: failed to rollback read-only transaction: {rollback_err}");
+    }
+    if conn.has_active_transaction() {
+        conn.mark_unrecyclable();
+    }
+    outcome
+}
+
 pub async fn execute_batch(
     params: &ConnectionParams,
     queries: &[String],
