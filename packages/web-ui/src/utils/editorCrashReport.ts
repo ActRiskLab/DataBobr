@@ -39,7 +39,7 @@ export function formatEditorCrashReport(report: EditorCrashReport): string {
     return redactCrashText(sections.filter(Boolean).join('\n\n'));
 }
 
-const TABULARIS_REPO_URL = 'https://github.com/TabularisDB/tabularis';
+const TABULARIS_REPO_URL = 'https://github.com/ActRiskLab/DataBobr';
 const MAX_TITLE_MESSAGE_LENGTH = 80;
 const MAX_DESCRIPTION_MESSAGE_LENGTH = 300;
 const MAX_FIELD_LENGTH = 100;

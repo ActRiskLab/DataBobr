@@ -108,7 +108,7 @@ export function InfoTab() {
                     <button
                         onClick={() =>
                             void platform.openExternalUrl(
-                                'https://github.com/TabularisDB/tabularis',
+                                'https://github.com/ActRiskLab/DataBobr',
                             )
                         }
                         className="flex items-center gap-2 bg-surface-secondary hover:bg-surface-tertiary text-primary px-4 py-2 rounded-lg font-medium transition-colors border border-strong"
@@ -272,7 +272,7 @@ export function InfoTab() {
                                 <button
                                     onClick={() =>
                                         void platform.openExternalUrl(
-                                            'https://github.com/TabularisDB/tabularis/blob/main/docs/web/WEB_MODE_UPGRADES.md',
+                                            'https://github.com/ActRiskLab/DataBobr/blob/main/docs/web/WEB_MODE_UPGRADES.md',
                                         )
                                     }
                                     className="mt-3 flex items-center gap-2 text-sm font-medium text-accent hover:text-accent/90 hover:underline"
@@ -440,12 +440,12 @@ export function InfoTab() {
                     <button
                         onClick={() =>
                             void platform.openExternalUrl(
-                                'https://github.com/TabularisDB/tabularis',
+                                'https://github.com/ActRiskLab/DataBobr',
                             )
                         }
                         className="text-accent hover:text-accent/90 font-medium text-sm hover:underline"
                     >
-                        github.com/TabularisDB/tabularis
+                        github.com/ActRiskLab/DataBobr
                     </button>
                 </div>
             </SettingSection>

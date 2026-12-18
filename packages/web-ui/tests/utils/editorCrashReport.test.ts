@@ -88,7 +88,7 @@ describe('buildEditorCrashIssueUrl', () => {
     it('targets the bug report form with its field ids', () => {
         const url = new URL(buildEditorCrashIssueUrl(report()));
         expect(`${url.origin}${url.pathname}`).toBe(
-            'https://github.com/TabularisDB/tabularis/issues/new',
+            'https://github.com/ActRiskLab/DataBobr/issues/new',
         );
         expect(url.searchParams.get('template')).toBe('bug_report.yml');
         expect(url.searchParams.get('title')).toBe(

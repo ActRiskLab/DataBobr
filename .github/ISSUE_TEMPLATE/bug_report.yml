@@ -1,5 +1,5 @@
 name: 🐛 Bug Report
-description: Create a report to help us improve Tabularis
+description: Create a report to help us improve DataBobr
 title: "[Bug]: "
 labels: ["bug"]
 body:
@@ -38,14 +38,14 @@ body:
   - type: input
     id: app-version
     attributes:
-      label: Tabularis Version
-      description: What version of Tabularis are you running? (e.g., v0.8.9)
-      placeholder: v0.8.9
+      label: DataBobr Version
+      description: What version of DataBobr are you running? (e.g., v0.36.0)
+      placeholder: v0.36.0
     validations:
       required: true
   - type: textarea
     id: logs
     attributes:
       label: Relevant Log Output
-      description: Please copy and paste any relevant log output. You can enable debug logs with `tabularis --debug`.
+      description: Please copy and paste any relevant log output. You can enable debug logs with `databobr --debug`.
       render: shell

@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Before you submit an issue we recommend you visit [Tabularis Help](https://github.com/TabularisDB/tabularis/discussions) if you have any questions regarding using Tabularis.
+        Before you submit an issue we recommend you visit [DataBobr Discussions](https://github.com/ActRiskLab/DataBobr/discussions) if you have any questions regarding using DataBobr.
   - type: checkboxes
     id: prerequisites
     attributes:
@@ -61,10 +61,10 @@ body:
       label: Contributor notes
       description: Keep this footer, adapting implementation and validation notes to the scope of the proposal.
       value: |
-        - Follow the repo rules in [`.rules/`](https://github.com/TabularisDB/tabularis/tree/main/.rules) (Rust, TypeScript, React, design tokens, accessibility, testing).
+        - Follow the repo rules in [`.rules/`](https://github.com/ActRiskLab/DataBobr/tree/main/.rules) (Rust, TypeScript, React, design tokens, accessibility, testing).
         - Add any new UI strings to every locale under `packages/web-ui/src/i18n/locales/`.
         - Keep shared backend logic in `src-tauri/src/application/` and transport-specific code in the corresponding transport module; preserve the desktop-free build.
         - Run the relevant tests and repository checks, including `cargo check --no-default-features` from `src-tauri/` for backend changes.
-        - Questions? Ask here or on [Discord](https://discord.com/invite/K2hmhfHRSt).
+        - Questions? Ask here or in [GitHub Discussions](https://github.com/ActRiskLab/DataBobr/discussions).
     validations:
       required: true

@@ -73,9 +73,9 @@ describe('WhatsNewModal', () => {
     it('opens the project repository externally to leave a star without dismissing', () => {
         const {onClose} = renderModal();
         const link = screen.getByRole('link', {name: 'whatsNew.supportStarAction'});
-        expect(link).toHaveAttribute('href', 'https://github.com/TabularisDB/tabularis');
+        expect(link).toHaveAttribute('href', 'https://github.com/ActRiskLab/DataBobr');
         fireEvent.click(link);
-        expect(openUrl).toHaveBeenCalledExactlyOnceWith('https://github.com/TabularisDB/tabularis');
+        expect(openUrl).toHaveBeenCalledExactlyOnceWith('https://github.com/ActRiskLab/DataBobr');
         expect(onClose).not.toHaveBeenCalled();
     });
 

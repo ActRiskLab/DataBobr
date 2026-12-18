@@ -7,10 +7,10 @@
  */
 
 export const LINKS = {
-    WEBSITE: 'https://tabularis.dev',
+    WEBSITE: 'https://github.com/ActRiskLab/DataBobr',
     DISCORD: 'https://discord.com/invite/K2hmhfHRSt',
-    GITHUB: 'https://github.com/TabularisDB/tabularis',
-    GITHUB_ISSUES: 'https://github.com/TabularisDB/tabularis/issues',
+    GITHUB: 'https://github.com/ActRiskLab/DataBobr',
+    GITHUB_ISSUES: 'https://github.com/ActRiskLab/DataBobr/issues',
     X: 'https://x.com/tabularisdb',
     BLUESKY: 'https://bsky.app/profile/tabularis.bsky.social',
     MASTODON: 'https://mastodon.social/@tabularis',

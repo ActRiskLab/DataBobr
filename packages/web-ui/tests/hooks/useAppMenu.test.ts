@@ -130,7 +130,7 @@ describe('useAppMenu', () => {
         expect(navigateMock).toHaveBeenCalledWith('/connections', {state: {openNew: true}});
         expect(openPaletteMock).toHaveBeenCalledWith('all');
         expect(openExternalUrlMock).toHaveBeenCalledWith(
-            'https://github.com/TabularisDB/tabularis/issues',
+            'https://github.com/ActRiskLab/DataBobr/issues',
         );
     });
 

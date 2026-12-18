@@ -252,7 +252,7 @@ describe('EditorErrorBoundary', () => {
 
         expect(openExternalUrl).toHaveBeenCalledTimes(1);
         const url = new URL(openExternalUrl.mock.calls[0][0]);
-        expect(url.pathname).toBe('/TabularisDB/tabularis/issues/new');
+        expect(url.pathname).toBe('/ActRiskLab/DataBobr/issues/new');
         expect(url.searchParams.get('template')).toBe('bug_report.yml');
         expect(url.searchParams.get('logs')).toContain('Message: boom');
     });

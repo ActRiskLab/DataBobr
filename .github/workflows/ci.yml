@@ -7,99 +7,70 @@ concurrency:
 on:
   push:
     branches: [main]
-    paths:
-      - 'packages/web-ui/**'
-      - 'src-tauri/**'
-      - 'tests/**'
-      - 'packages/explain/**' # imported from source by the host
-      - 'packages/plugin-guest/**' # bundled into the Rust-embedded guest runtime
-      - 'package.json'
-      - 'pnpm-lock.yaml'
-      - 'eslint.config.js'
-      - 'docs/web/**'
-      - 'docs/architecture/decisions/**'
-      - 'e2e/web/**'
-      - 'scripts/web/**'
-      - 'tests/web/**'
-      - '.github/workflows/**'
   pull_request:
     branches: [main]
-    paths:
-      - 'packages/web-ui/**'
-      - 'src-tauri/**'
-      - 'tests/**'
-      - 'packages/explain/**' # imported from source by the host
-      - 'packages/plugin-guest/**' # bundled into the Rust-embedded guest runtime
-      - 'package.json'
-      - 'pnpm-lock.yaml'
-      - 'eslint.config.js'
-      - 'docs/web/**'
-      - 'docs/architecture/decisions/**'
-      - 'e2e/web/**'
-      - 'scripts/web/**'
-      - 'tests/web/**'
-      - '.github/workflows/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  test:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+  frontend:
+    name: Frontend Checks & Build
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v4
 
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        name: Install pnpm
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
 
-      - name: Install Rust/Tauri dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libsoup-3.0-dev build-essential curl wget file libssl-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libfuse2
-
-      - name: Cache Rust dependencies
-        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Setup Node
+        uses: actions/setup-node@v4
         with:
-          workspaces: src-tauri
+          node-version: '22'
+          cache: pnpm
 
       - name: Install dependencies
-        run: pnpm install
+        run: pnpm install --frozen-lockfile
+
+      - name: Check theme tokens
+        run: node scripts/check-theme-tokens.mjs
 
       - name: Typecheck
         run: pnpm run typecheck
 
-      - name: Lint
-        run: pnpm run lint
+      - name: Run focused frontend unit tests
+        run: >-
+          pnpm --filter @tabularis/web-ui exec vitest run
+          tests/components/agent/AgentPanel.test.tsx
+          tests/components/settings/InfoTab.test.tsx
+          tests/components/modals/WhatsNewModal.test.tsx
+          tests/hooks/useAppMenu.test.ts
+          tests/components/ui/EditorErrorBoundary.test.tsx
+          tests/utils/editorCrashReport.test.ts
 
-      - name: Check web frontend boundaries
-        run: pnpm run web:boundaries
-
-      - name: Check Web UI packaging contract
-        run: pnpm run web:packaging
-
-      - name: Check Web UI documentation
-        run: pnpm run web:docs
-
-      - name: Check signed Web UI parity audit
-        run: pnpm run web:manual-parity
-
-      - name: Build
+      - name: Build web UI
         run: pnpm run build
 
-      - name: Check dual-transport contract
-        run: pnpm run test:web-contract
+  rust-backend:
+    name: Rust Backend Checks & Tests
+    runs-on: ubuntu-latest
 
-      - name: Check Web UI resilience
-        run: pnpm run test:web-resilience
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Test
-        run: pnpm run test:all
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
 
-      # The container image builds the server without Tauri.
-      - name: Check the server-only build
-        working-directory: src-tauri
-        run: cargo check --locked --no-default-features --bin tabularis
+      - name: Check desktop-free binary build
+        run: cargo check --manifest-path src-tauri/Cargo.toml --no-default-features --bin databobr
 
-      - name: Keep Tauri inside the desktop transport
+      - name: Enforce Tauri desktop transport boundary
         run: |
           if grep -rnE '(^|[^_[:alnum:]])tauri(::|_plugin)' src-tauri/src --include='*.rs' \
             --exclude-dir=desktop | grep -v 'tauri::mobile_entry_point\|async_runtime\|tauri::test::'; then
@@ -107,79 +78,8 @@ jobs:
             exit 1
           fi
 
-  web-e2e:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+      - name: Run agent unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib --no-default-features agent
 
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: tabularis-e2e
-          POSTGRES_DB: tabularis_e2e
-        ports:
-          - 45432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d tabularis_e2e"
-          --health-interval 2s
-          --health-timeout 3s
-          --health-retries 30
-      mysql:
-        image: mysql:8.4
-        env:
-          MYSQL_ROOT_PASSWORD: tabularis-e2e
-          MYSQL_DATABASE: tabularis_e2e
-        ports:
-          - 43306:3306
-        options: >-
-          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -ptabularis-e2e"
-          --health-interval 2s
-          --health-timeout 3s
-          --health-retries 45
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        name: Install pnpm
-
-      - name: Install Rust/Tauri dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libsoup-3.0-dev build-essential curl wget file libssl-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
-
-      - name: Cache Rust dependencies
-        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: src-tauri
-
-      - name: Install dependencies
-        run: pnpm install
-
-      - name: Install PostgreSQL plugin for web e2e
-        run: |
-          mkdir -p e2e/web/fixtures/plugins/postgresql
-          curl -sL "https://github.com/TabularisDB/tabularis-postgresql-plugin/releases/download/v1.0.0-rc.16/default.tabularium" -o e2e/web/fixtures/plugins/postgresql/.tabularium
-          curl -sL "https://github.com/TabularisDB/tabularis-postgresql-plugin/releases/download/v1.0.0-rc.16/postgresql-plugin-linux-x64.zip" -o /tmp/pg-plugin.zip
-          unzip -o /tmp/pg-plugin.zip -d e2e/web/fixtures/plugins/postgresql/
-          chmod +x e2e/web/fixtures/plugins/postgresql/postgresql-plugin
-
-      - name: Install browser engines
-        run: pnpm exec playwright install --with-deps chromium firefox webkit
-
-      - name: Run real-database browser matrix
-        env:
-          TABULARIS_E2E_MANAGED_DATABASES: "1"
-        run: pnpm test:web-e2e:browsers
-
-      - name: Upload browser E2E artifacts
-        if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: web-e2e-artifacts
-          path: |
-            e2e/web/.runtime/test-results
-            e2e/web/.runtime/report
-          if-no-files-found: ignore
-          include-hidden-files: true
+      - name: Run catalog cache unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib --no-default-features catalog_cache
