@@ -1,9 +1,55 @@
-<svg width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg">
-<path d="M499.561 756.104V915.577L337.96 815.641V671.051L499.561 756.104ZM686.677 832.65L525.077 915.577V756.104L686.677 675.304V832.65ZM499.561 728.462L354.971 649.788L499.561 577.493V728.462ZM686.677 645.535L525.077 726.335V568.987L686.677 488.188V645.535ZM318.831 469.051V630.65L159.357 543.472V383.998L318.831 469.051ZM499.561 551.977L342.213 628.524V471.177L499.561 392.503V551.977ZM684.552 458.419L525.079 537.093V381.871L684.552 303.197V458.419ZM484.675 371.24L331.58 447.787L178.485 364.86L331.58 288.313L484.675 371.24ZM865.288 369.113L705.814 445.661V294.692L865.288 213.893V369.113ZM663.286 284.061L512.317 360.608L357.097 275.556L508.064 199.008L663.286 284.061ZM844.028 192.629L693.06 271.303L537.839 186.25L690.934 107.576L844.028 192.629Z" fill="url(#paint0_linear_934_36)"/>
-<defs>
-<linearGradient id="paint0_linear_934_36" x1="803.953" y1="104.792" x2="159.356" y2="968.425" gradientUnits="userSpaceOnUse">
-<stop offset="0.264434" stop-color="#376AEC"/>
-<stop offset="0.802885" stop-color="#3EE3CE"/>
-</linearGradient>
-</defs>
+<svg width="512" height="512" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#243038"/>
+      <stop offset="100%" stop-color="#172026"/>
+    </linearGradient>
+  </defs>
+  <!-- Rounded square app base -->
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+
+  <!-- Ears (dark graphite + emerald inner rim) -->
+  <polygon points="118,108 168,120 146,154 102,150" fill="#21BA72"/>
+  <polygon points="102,150 146,154 134,186 98,176" fill="#333F48"/>
+  <polygon points="394,108 344,120 366,154 410,150" fill="#21A038"/>
+  <polygon points="410,150 366,154 378,186 414,176" fill="#29343C"/>
+
+  <!-- Crown & Forehead facets -->
+  <polygon points="256,92 168,120 206,184 256,226" fill="#21BA72"/>
+  <polygon points="256,92 344,120 306,184 256,226" fill="#21A038"/>
+  <polygon points="168,120 146,154 206,184" fill="#42E3B4"/>
+  <polygon points="344,120 366,154 306,184" fill="#31D185"/>
+
+  <!-- Upper cheeks & temples -->
+  <polygon points="146,154 108,244 176,224 206,184" fill="#21BA72"/>
+  <polygon points="366,154 404,244 336,224 306,184" fill="#21A038"/>
+  <polygon points="206,184 176,224 220,248 256,226" fill="#42E3B4"/>
+  <polygon points="306,184 336,224 292,248 256,226" fill="#31D185"/>
+
+  <!-- Side cheeks -->
+  <polygon points="108,244 82,286 176,256 176,224" fill="#42E3B4"/>
+  <polygon points="404,244 430,286 336,256 336,224" fill="#21BA72"/>
+  <polygon points="82,286 124,364 176,312 176,256" fill="#21BA72"/>
+  <polygon points="430,286 388,364 336,312 336,256" fill="#21A038"/>
+
+  <!-- Muzzle bright mint facets -->
+  <polygon points="176,256 220,248 256,282 256,318 206,336 176,312" fill="#8BF3D4"/>
+  <polygon points="336,256 292,248 256,282 256,318 306,336 336,312" fill="#42E3B4"/>
+
+  <!-- Chin dark graphite facets -->
+  <polygon points="124,364 176,312 206,336 256,318 256,426" fill="#333F48"/>
+  <polygon points="388,364 336,312 306,336 256,318 256,426" fill="#28333B"/>
+
+  <!-- Eyes -->
+  <polygon points="164,186 192,196 194,218 166,214" fill="#232E36"/>
+  <polygon points="348,186 320,196 318,218 346,214" fill="#232E36"/>
+
+  <!-- Nose & philtrum line -->
+  <polygon points="222,238 256,226 290,238 290,262 256,282 222,262" fill="#28333B"/>
+  <polygon points="256,226 290,238 290,262 256,282" fill="#1E272E"/>
+  <rect x="251" y="276" width="10" height="46" fill="#232E36"/>
+
+  <!-- Iconic snow-white beaver teeth -->
+  <polygon points="220,330 251,318 254,378 230,378" fill="#EEF3FF"/>
+  <polygon points="292,330 261,318 258,378 282,378" fill="#FFFFFF"/>
 </svg>
