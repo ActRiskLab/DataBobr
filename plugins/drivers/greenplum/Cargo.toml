@@ -41,6 +41,12 @@ sha2 = "0.11"
 [patch.crates-io]
 tokio-postgres = { path = "vendor/tokio-postgres" }
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 lto = true
 codegen-units = 1

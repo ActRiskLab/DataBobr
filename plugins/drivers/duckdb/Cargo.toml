@@ -11,3 +11,14 @@ log = "0.4"
 base64 = "0.22"
 chrono = "0.4"
 sha2 = "0.11"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "symbols"

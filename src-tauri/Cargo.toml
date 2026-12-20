@@ -40,6 +40,12 @@ desktop = [
 ]
 e2e-testing = ["desktop", "dep:tauri-plugin-webdriver-automation"]
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 codegen-units = 1
 lto = true
